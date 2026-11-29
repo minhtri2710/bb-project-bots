@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyMemoryOperation,
   DEFAULT_MEMORY_TEMPLATE,
+  MEMORY_MAX_CHARS,
   deterministicAvatar,
   parseBotMarkdown,
   projectBotHash,
@@ -80,9 +81,50 @@ describe("bot-file frontmatter and memory operations", () => {
     expect(rRead.changed).toBe(false);
     expect(rRead.body).toBe(body);
 
-    const rReplace = applyMemoryOperation(body, { action: "replace", text: "## Facts\n- Compacted" });
+    const compacted = "## Facts\n- Compacted\n\n## Lessons\n\n## Preferences\n\n## Notes\n";
+    const rReplace = applyMemoryOperation(body, { action: "replace", text: compacted });
     expect(rReplace.changed).toBe(true);
-    expect(rReplace.body).toBe("## Facts\n- Compacted\n");
+    expect(rReplace.body).toBe(compacted);
+  });
+
+  it("replace must keep the Facts, Lessons, and Preferences headings", () => {
+    const body = "## Facts\n- A\n\n## Lessons\n- B\n\n## Deploy\n- C\n";
+    expect(() => applyMemoryOperation(body, { action: "replace", text: "## Facts\n- A\n\n## Deploy\n- C" })).toThrow();
+    expect(() => applyMemoryOperation(body, { action: "replace", text: "" })).toThrow();
+    // Other sections may be merged away
+    expect(applyMemoryOperation(body, { action: "replace", text: "## Facts\n- A; C\n\n## Lessons\n- B" }).body).toBe("## Facts\n- A; C\n\n## Lessons\n- B\n");
+  });
+
+  it("allows a change that shrinks memory already over the limit", () => {
+    const body = `## Facts\n- ${"x".repeat(MEMORY_MAX_CHARS)}\n- Stale entry\n`;
+    expect(applyMemoryOperation(body, { action: "forget", text: "Stale entry" }).changed).toBe(true);
+    expect(() => applyMemoryOperation(body, { action: "fact", text: "New" })).toThrow();
+    expect(applyMemoryOperation(body.replace(/\n/g, "\r\n"), { action: "forget", text: "Absent" }).changed).toBe(false);
+  });
+
+  it("forget removes only an exact entry and lists candidates for a partial text", () => {
+    const body = "## Facts\n- Deploy flow: `main` then reload [2026-11-28 | medium]\n- Keep PRs small and focused [2026-11-28 | high]\n";
+    expect(applyMemoryOperation(body, { action: "forget", text: "Deploy  flow: `main` then reload [2026-11-01 | low]" }).body).toBe(
+      "## Facts\n- Keep PRs small and focused [2026-11-28 | high]\n",
+    );
+    // A partial text, a different case, or the tag alone deletes nothing
+    expect(() => applyMemoryOperation(body, { action: "forget", text: "Keep PRs small" })).toThrow("Keep PRs small and focused");
+    // A section that misses also lists the entry where it is
+    expect(() => applyMemoryOperation(body, { action: "forget", text: "Keep PRs small and focused", section: "lessons" })).toThrow("Keep PRs small and focused");
+    expect(() => applyMemoryOperation(body, { action: "forget", text: "keep prs small and focused" })).toThrow();
+    expect(applyMemoryOperation(body, { action: "forget", text: "2026-11-28 | high" }).changed).toBe(false);
+    expect(applyMemoryOperation(body, { action: "forget", text: "## Facts" }).changed).toBe(false);
+  });
+
+  it("forget removes every copy of an entry, or only those in the given section, and only bullets", () => {
+    const body = "## Facts\n- Use pnpm [2026-11-01 | low]\n- Use pnpm [2026-11-28 | high]\n- Use `Pnpm`\nUse pnpm\n\n## Deploy\n- Use pnpm\n";
+    expect(applyMemoryOperation(body, { action: "forget", text: "Use pnpm", section: "facts" }).body).toBe(
+      "## Facts\n- Use `Pnpm`\nUse pnpm\n\n## Deploy\n- Use pnpm\n",
+    );
+    expect(applyMemoryOperation(body, { action: "forget", text: "Use pnpm" }).body).toBe("## Facts\n- Use `Pnpm`\nUse pnpm\n\n## Deploy\n");
+    expect(() => applyMemoryOperation("## Notes\nfree note line [2026-11-01 | low]\n", { action: "forget", text: "free note line" })).toThrow();
+    // A "###" heading stays inside its "##" section
+    expect(applyMemoryOperation("## Facts\n### Deploy\n- Use pnpm\n", { action: "forget", text: "Use pnpm", section: "facts" }).changed).toBe(true);
   });
 });
 

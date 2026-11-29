@@ -284,28 +284,66 @@ export function applyMemoryOperation(currentBody: string, op: MemoryOperation): 
     const needle = stripMemoryTag(sanitizeSingleLine(op.text ?? ""));
     if (!needle) throw new Error("Provide text to forget.");
     const lines = currentBody.replace(/\r\n/g, "\n").split("\n");
-    const kept = lines.filter((line) => {
-      const stripped = line.trim().replace(/^[-*]\s+/, "");
-      const strippedBase = stripMemoryTag(stripped);
-      return stripped !== needle && strippedBase !== needle && line.trim() !== needle;
+    const entry = (line: string) => stripMemoryTag(line.trim().replace(/^[-*]\s+/, "").replace(/\s+/g, " "));
+    const isBullet = (line: string) => /^\s*[-*]\s/.test(line);
+    const only = op.section ? SECTION_HEADINGS[op.section].toLowerCase() : null;
+    // shortcut: here and in the replace guard, "##" lines inside code fences count as headings; parse fences if memory starts holding markdown snippets.
+    // Sections end at "##" headings only, as in insertBulletUnderSection.
+    let section = "";
+    const keyed = lines.map((line) => {
+      if (/^##\s+/.test(line)) section = line.trim().toLowerCase();
+      return { line, section };
     });
-    const changed = kept.length !== lines.length;
+    const bullets = keyed.filter((k) => isBullet(k.line));
+    const matches = bullets.filter((k) => entry(k.line) === needle && (!only || k.section === only));
+    const label = (k: { line: string; section: string }) => `${JSON.stringify(entry(k.line))} in ${k.section || "(no section)"}`;
+    if (matches.length === 0) {
+      // A partial text, or a section that misses, never deletes; it lists entries it could mean so the next call names one exactly.
+      const similar = bullets.filter((k) => entry(k.line).toLowerCase().includes(needle.toLowerCase()));
+      if (similar.length > 0) {
+        const shown = similar.length > 5 ? ` (showing 5 of ${similar.length})` : "";
+        throw new Error(
+          `No entry${only ? ` in ${SECTION_HEADINGS[op.section!]}` : ""} is exactly "${needle}". Entries containing it${shown}; call forget again with one entry's exact text (and its section, if that is facts, lessons, preferences, or notes):\n${similar.slice(0, 5).map(label).join("\n")}`,
+        );
+      }
+      if (keyed.some((k) => !isBullet(k.line) && !/^#{1,6}\s/.test(k.line.trim()) && stripMemoryTag(k.line.trim().replace(/\s+/g, " ")) === needle)) {
+        throw new Error(`"${needle}" is freeform text, not a bullet entry; forget removes bullets only. Use replace to edit freeform text.`);
+      }
+    }
+    const kept = keyed.filter((k) => !matches.includes(k)).map((k) => k.line);
+    const changed = matches.length > 0;
     const next = changed ? `${kept.join("\n").trimEnd()}\n` : currentBody;
     result = { body: next, changed };
-    summary = changed ? "Removed matching memory entry." : "No matching memory entry found.";
+    summary = changed
+      ? `Removed memory entry${matches.length > 1 ? ` (${matches.length} copies)` : ""}:\n${matches.map(label).join("\n")}`
+      : "No matching memory entry found.";
   } else if (op.action === "replace") {
     if (op.text === undefined) throw new Error("Provide text for replace.");
     const next = op.text.replace(/\r\n/g, "\n").trimEnd();
     const formatted = next ? `${next}\n` : "";
+    // fact/lesson/preference write into these sections, so a condense keeps them; other sections may be merged away.
+    const headings = (body: string) =>
+      new Set(body.replace(/\r\n/g, "\n").split("\n").filter((line) => /^##\s+/.test(line)).map((line) => line.trim().toLowerCase()));
+    const before = headings(currentBody);
+    const after = headings(formatted);
+    const dropped = [SECTION_HEADINGS.facts, SECTION_HEADINGS.lessons, SECTION_HEADINGS.preferences].filter(
+      (heading) => before.has(heading.toLowerCase()) && !after.has(heading.toLowerCase()),
+    );
+    if (dropped.length > 0) {
+      throw new Error(
+        `replace would drop the section heading(s) ${dropped.join(", ")}. Keep them (an empty section is fine), or remove single entries with action "forget".`,
+      );
+    }
     result = { body: formatted, changed: formatted !== currentBody };
     summary = result.changed ? "Replaced memory body." : "Memory unchanged.";
   } else {
     throw new Error(`Unsupported memory action: ${String(op.action)}`);
   }
 
-  if (result.body.length > MEMORY_MAX_CHARS) {
+  // A change that does not grow the body is allowed even over the limit, so forget can free space.
+  if (result.changed && result.body.length > MEMORY_MAX_CHARS && result.body.length > currentBody.replace(/\r\n/g, "\n").length) {
     throw new Error(
-      `Memory exceeds the ${MEMORY_MAX_CHARS}-character limit (${result.body.length} chars). Read memory, condense it, and use action "replace".`,
+      `Memory exceeds the ${MEMORY_MAX_CHARS}-character limit (${result.body.length} chars). Free space first: remove stale entries with action "forget", or read memory and "replace" it with a condensed body that keeps the Facts, Lessons, and Preferences headings.`,
     );
   }
 

@@ -45,7 +45,7 @@ export const memoryToolSchema = z.object({
   text: z.string().max(12000).nullish()
     .describe("Memory entry or text body. Required for all actions except read."),
   section: z.enum(["facts", "lessons", "preferences", "notes"]).nullish()
-    .describe("Optional section when using action='add' (defaults to 'notes')."),
+    .describe("Section for action='add' (defaults to 'notes'); for action='forget', removes the entry only from that section."),
   confidence: z.enum(["high", "medium", "low"]).nullish()
     .describe("Confidence tag for new entries (default 'high')."),
 }).strict();

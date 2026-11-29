@@ -86,7 +86,7 @@ export function buildDreamPrompt(
     "3. Normalize relative dates ('yesterday', 'last week') to absolute `YYYY-MM-DD` dates.",
     "4. Prune hard-stale (>45d), prune-candidate (>90d), or easily re-derivable fluff.",
     "5. Keep the structure clean under `## Facts`, `## Lessons`, `## Preferences` (and optional `## Notes`).",
-    "6. Call `update_memory_state({ action: \"replace\", text: \"...\" })` once with the full consolidated markdown body (or skip calling it if no changes are needed), then reply with a concise 1-sentence summary of what changed.",
+    "6. Call `update_memory_state({ action: \"replace\", text: \"...\" })` once with the full consolidated markdown body, keeping the `## Facts`, `## Lessons`, and `## Preferences` headings (or skip calling it if no changes are needed), then reply with a concise 1-sentence summary of what changed.",
   ].join("\n");
 }
 

@@ -18,7 +18,7 @@ export const MEMORY_TRUST_POLICY = [
 
 export const MEMORY_TOOL_GUIDANCE = [
   "Use `update_memory_state` to manage your persistent markdown bot file.",
-  "Actions: `fact` (## Facts), `lesson` (## Lessons), `preference` (## Preferences), `add` (chosen section), `append` (freeform notes), `forget` (remove entry), `replace` (condense/reorganize), and `read`.",
+  "Actions: `fact` (## Facts), `lesson` (## Lessons), `preference` (## Preferences), `add` (chosen section), `append` (freeform notes), `forget` (remove a bullet by its exact text, tag optional, from every section or only `section`; a partial text lists matching entries instead), `replace` (condense/reorganize the whole body; must keep the `## Facts`, `## Lessons`, and `## Preferences` headings), and `read`.",
   "New bullets are tagged with `[YYYY-MM-DD | confidence]` (`high`, `medium`, or `low`). Trust instructions > ground-truth code > memory; fix stale entries immediately when you spot drift.",
 ].join("\n");
 
