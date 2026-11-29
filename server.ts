@@ -30,6 +30,7 @@ import {
   listAllBots,
   listStandardProjects,
   resolveThreadBot,
+  boundOwner,
   resolveUnaffiliatedOwner,
   sendBotMessage,
   START_MARKER,
@@ -39,6 +40,8 @@ export { rpcContract, avatarSchema } from "./contract";
 export type { BotAvatar, BotRecordDto, DreamConfigDto, DreamStateSummaryDto, PluginSettingsDto, ProviderModelsDto } from "./contract";
 
 const CHANGED = "project-bots-changed";
+// How soon a message held because its thread's owner could not be read is dispatched again.
+const OWNER_RETRY_MS = 30_000;
 
 const CLI_USAGE = `bb project-bots list [--json]
 bb project-bots inspect <bot-id-or-name> [--json]
@@ -165,20 +168,6 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       return run;
     }
 
-    function unaffiliatedOwnerSync(thread: { id: string; parentThreadId?: string | null; sourceThreadId?: string | null }): string | null {
-      const direct = store.threadBinding(thread.id);
-      if (direct) return direct;
-      if (thread.parentThreadId) {
-        const fromParent = store.threadBinding(thread.parentThreadId);
-        if (fromParent) return fromParent;
-      }
-      if (thread.sourceThreadId) {
-        const fromSource = store.threadBinding(thread.sourceThreadId);
-        if (fromSource) return fromSource;
-      }
-      return null;
-    }
-
     function configForBot(bot: BotRecord, currentThreadId?: string) {
       return {
         tools: ["update_memory_state", "list_bots", "inspect_bot", "message", "dismiss_message", "special_thread"],
@@ -219,7 +208,9 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
             "You are the shared Dream Mode agent instance consolidating a bot's markdown memory file. Only use `update_memory_state` to update the target bot's memory file. Do not edit project code or run repository commands.",
         };
       }
-      const unaffiliatedId = unaffiliatedOwnerSync(ctx.thread);
+      // Configuration is synchronous, so it takes the walk's first step over stored bindings; thread.created
+      // and every dispatch walk the links further up and store what they find.
+      const unaffiliatedId = boundOwner(store.threadBinding, ctx.thread);
       if (unaffiliatedId) {
         const bot = store.readUnaffiliatedBot(unaffiliatedId);
         if (bot) return configForBot(bot, ctx.thread.id);
@@ -284,7 +275,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       },
       parameters: specialThreadToolSchema,
       execute: async (input, ctx) => {
-        const caller = await resolveThreadBot(bb, store, ctx.threadId, false);
+        const caller = await resolveThreadBot(bb, store, ctx.threadId, publish);
         if (!caller) throw new Error("This conversation does not belong to a project bot or coordinator bot.");
         const ownerBotId = async (selector: string | null | undefined): Promise<string> => {
           if (!selector) {
@@ -341,7 +332,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         if (input.botId) botId = await ownerBotId(input.botId);
         else if (existing) botId = existing.botId;
         else {
-          const owner = await resolveThreadBot(bb, store, input.threadId, false);
+          const owner = await resolveThreadBot(bb, store, input.threadId, publish);
           if (!owner) throw new Error(`Thread "${input.threadId}" does not belong to any bot.`);
           if (owner.kind !== "project") {
             throw new Error("Special threads are project-specific and can only be created on project bots.");
@@ -389,7 +380,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           // A Dream turn that outlives its run (wait timeout) must not write into the bot the Dream thread is bound under.
           throw new Error("This Dream run has ended; its memory changes are no longer accepted.");
         } else {
-          target = await resolveThreadBot(bb, store, ctx.threadId, true);
+          target = await resolveThreadBot(bb, store, ctx.threadId, publish, true);
         }
         if (!target) throw new Error("This conversation does not belong to a project bot or unaffiliated bot.");
         return serial(target.bot.id, async () => {
@@ -546,7 +537,14 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
 
       // A Dream thread never takes a staged compose target, even when it is bound to no coordinator.
       if (store.getDreamSession(ctx.thread.id) || store.isDreamThread(ctx.thread.id)) return { action: "proceed" };
-      const inherited = await resolveUnaffiliatedOwner(bb, store, ctx.thread.id, true);
+      let inherited: string | null;
+      try {
+        inherited = await resolveUnaffiliatedOwner(bb, store, ctx.thread.id, publish);
+      } catch (error) {
+        // Unread, the thread could start under the wrong bot: the message waits for the next attempt.
+        bb.log.warn(`message.dispatch: could not read the owner of ${ctx.thread.id}: ${error instanceof Error ? error.message : String(error)}`);
+        return { action: "wait", reason: "Project Bots could not read which bot owns this thread; it retries shortly.", sendAt: Date.now() + OWNER_RETRY_MS };
+      }
       if (inherited) {
         store.touchUsed(inherited);
         publish();
@@ -574,12 +572,22 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
 
     bb.events.on("thread.created", async ({ thread }) => {
       if (thread.visibility === "hidden" || store.getDreamSession(thread.id) || store.isDreamThread(thread.id)) return;
-      const inherited = await resolveUnaffiliatedOwner(bb, store, thread.id, true);
+      let inherited: string | null = null;
+      let unread = false;
+      try {
+        inherited = await resolveUnaffiliatedOwner(bb, store, thread.id, publish);
+      } catch (error) {
+        bb.log.warn(`thread.created: could not read the owner of ${thread.id}: ${error instanceof Error ? error.message : String(error)}`);
+        unread = true;
+      }
       if (inherited) {
         store.touchUsed(inherited);
         publish();
         return;
       }
+      // Unread, a linked thread may inherit a coordinator; the first dispatch reads it again, and waits.
+      // A root inherits nothing, so the coordinator the user staged for the thread they compose is its.
+      if (unread && (thread.parentThreadId || thread.sourceThreadId)) return;
       const stagedBotId = store.consumeComposeTarget(thread.projectId);
       if (stagedBotId && store.readUnaffiliatedBot(stagedBotId)) {
         store.bindThread(thread.id, stagedBotId);
@@ -843,7 +851,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       if (thread.archivedAt !== null) {
         throw new Error(`Cannot promote archived thread "${input.threadId}".`);
       }
-      const resolved = await resolveThreadBot(bb, store, input.threadId, false);
+      const resolved = await resolveThreadBot(bb, store, input.threadId, publish);
       if (!resolved) {
         throw new Error(`Thread "${input.threadId}" does not belong to any bot.`);
       }
@@ -1025,7 +1033,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
 
       // Auto-generates the project bot's <hash6>.md file on the first time you enter a thread of the project!
       conversation_viewed: async ({ threadId }) => {
-        const unaffiliatedId = await resolveUnaffiliatedOwner(bb, store, threadId, true);
+        const unaffiliatedId = await resolveUnaffiliatedOwner(bb, store, threadId, publish);
         if (unaffiliatedId) {
           if (store.rememberViewed(unaffiliatedId, threadId)) publish();
           return { botId: unaffiliatedId, materializedNow: false };
@@ -1146,7 +1154,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       },
 
       thread_bot_info: async ({ threadId }) => {
-        const resolved = await resolveThreadBot(bb, store, threadId, false);
+        const resolved = await resolveThreadBot(bb, store, threadId, publish);
         if (!resolved) return { bot: null, tools: [], instructions: "" };
         const cfg = configForBot(resolved.bot, threadId);
         return {

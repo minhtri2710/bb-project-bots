@@ -5,6 +5,23 @@ import { describe, expect, it } from "vitest";
 import { createBotStore } from "../lib/bot-store";
 
 describe("bot store runtime state", () => {
+  it("stores an inherited owner only for a thread with no binding, so an explicit one always wins", () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "pb-store-"));
+    try {
+      const store = createBotStore(rootDir);
+      store.bindThread("thr_explicit", "bot_scout");
+      expect(store.inheritBindings([{ threadId: "thr_explicit", botId: "bot_chief" }, { threadId: "thr_child", botId: "bot_chief" }])).toBe(true);
+      expect(store.allBindings()).toEqual(
+        expect.arrayContaining([{ threadId: "thr_explicit", botId: "bot_scout" }, { threadId: "thr_child", botId: "bot_chief" }]),
+      );
+      // An explicit binding replaces an inherited one
+      store.bindThread("thr_child", "bot_scout");
+      expect(store.threadBinding("thr_child")).toBe("bot_scout");
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
   it("names every thread its state holds, and forgetting them leaves none behind", () => {
     const rootDir = mkdtempSync(join(tmpdir(), "pb-store-"));
     try {

@@ -621,15 +621,21 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
   }
 
   function bindThread(threadId: string, unaffiliatedBotId: string): boolean {
-    return bindThreads([{ threadId, botId: unaffiliatedBotId }]);
+    const state = loadState();
+    if (state.threadBindings[threadId] === unaffiliatedBotId) return false;
+    state.threadBindings[threadId] = unaffiliatedBotId;
+    saveState(state);
+    return true;
   }
 
-  // One write for many bindings; true when any changed.
-  function bindThreads(bindings: ReadonlyArray<{ threadId: string; botId: string }>): boolean {
+  // Owners inherited through parent/source links, in one write; true when any was stored. A thread bound
+  // meanwhile keeps its binding. A stored inherited owner then counts like an explicit binding, so a later
+  // change up the links does not move the thread.
+  function inheritBindings(bindings: ReadonlyArray<{ threadId: string; botId: string }>): boolean {
     const state = loadState();
-    const changed = bindings.filter(({ threadId, botId }) => state.threadBindings[threadId] !== botId);
-    if (changed.length === 0) return false;
-    for (const { threadId, botId } of changed) state.threadBindings[threadId] = botId;
+    const unbound = bindings.filter(({ threadId }) => state.threadBindings[threadId] === undefined);
+    if (unbound.length === 0) return false;
+    for (const { threadId, botId } of unbound) state.threadBindings[threadId] = botId;
     saveState(state);
     return true;
   }
@@ -1001,7 +1007,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     backupMemory,
     pruneOrphanBackups,
     bindThread,
-    bindThreads,
+    inheritBindings,
     threadBinding,
     noteAssignment,
     endAssignments,

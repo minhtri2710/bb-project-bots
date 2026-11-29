@@ -91,6 +91,16 @@ export async function listAllThreads(bb: BbPluginApi, args: Omit<ThreadListArgs,
   }
 }
 
+// One step of the ownership walk, over stored bindings only: the coordinator bound to the thread, else
+// to its parent, else to its source.
+export function boundOwner(binding: (threadId: string) => string | null, thread: ThreadLinks & { id: string }): string | null {
+  return (
+    binding(thread.id) ||
+    (thread.parentThreadId ? binding(thread.parentThreadId) : null) ||
+    (thread.sourceThreadId ? binding(thread.sourceThreadId) : null)
+  );
+}
+
 // The one ownership walk: a thread belongs to the coordinator bound to it, or to the one bound to the
 // nearest thread up its parent/source links. `lookup` gives a thread's links, null when it is gone.
 async function ownerChain(
@@ -106,28 +116,26 @@ async function ownerChain(
     const thread = await lookup(current);
     if (!thread) break;
     chain.push(current);
-    const inherited =
-      (thread.parentThreadId ? binding(thread.parentThreadId) : null) ||
-      (thread.sourceThreadId ? binding(thread.sourceThreadId) : null);
+    const inherited = boundOwner(binding, { ...thread, id: current });
     if (inherited) return { botId: inherited, chain };
     current = thread.parentThreadId ?? thread.sourceThreadId ?? null;
   }
   return { botId: null, chain };
 }
 
+// The coordinator owning one thread, by the same walk as unaffiliatedOwners; null when it belongs to its
+// project's bot or is gone. Throws when a read fails.
 export async function resolveUnaffiliatedOwner(
   bb: BbPluginApi,
   store: BotStore,
   threadId: string,
-  persist = true,
+  publish: () => void,
 ): Promise<string | null> {
-  const { botId, chain } = await ownerChain(store.threadBinding, threadId, (id) =>
-    bb.sdk.threads.get({ threadId: id }).then(liveLinks, () => null),
-  );
-  if (botId && persist) {
-    store.bindThreads(chain.map((id) => ({ threadId: id, botId })));
-  }
-  return botId;
+  const bound = store.threadBinding(threadId);
+  if (bound) return bound;
+  const links = (await readLinks(bb, [threadId])).get(threadId);
+  if (!links) return null;
+  return (await unaffiliatedOwners(bb, store, [{ id: threadId, ...links }], publish)).get(threadId) ?? null;
 }
 
 const NEEDS_READ = Symbol("needs read");
@@ -137,34 +145,52 @@ const THREAD_IDS_PER_READ = 200;
 // A deleted thread ends an ownership walk like a missing one.
 const liveLinks = (row: ThreadLinks & { deletedAt?: number | null }): ThreadLinks | null => (row.deletedAt == null ? row : null);
 
-// Links of the given threads, archived and hidden ones included; null for a thread that is gone (the
-// host leaves unknown ids out). Throws when a read fails.
-async function readLinks(bb: BbPluginApi, threadIds: string[]): Promise<Map<string, ThreadLinks | null>> {
-  const found = new Map<string, ThreadLinks | null>(threadIds.map((id) => [id, null]));
+// The listed rows' links (null for a row marked deleted), and the given threads (at most
+// THREAD_IDS_PER_READ) the listings left out that still exist. Throws when a read fails.
+async function listLinks(
+  bb: BbPluginApi,
+  threadIds: readonly string[],
+): Promise<{ found: Map<string, ThreadLinks | null>; unlisted: Set<string> }> {
+  const found = new Map<string, ThreadLinks | null>();
+  const listed = new Set<string>();
   for (const archived of [false, true]) {
-    for (const row of await listAllThreads(bb, { threadIds, archived, includeHidden: true })) {
+    // The archived listing only for what the unarchived one left out: one listing for a live thread.
+    const unread = threadIds.filter((id) => !listed.has(id));
+    if (unread.length === 0) break;
+    // One page: the host returns at most one row per ID; one a capped page leaves out is confirmed below.
+    for (const row of await bb.sdk.threads.list({ threadIds: unread, archived, includeHidden: true, limit: unread.length })) {
+      listed.add(row.id);
       found.set(row.id, liveLinks(row));
     }
   }
-  return found;
+  // A thread unarchived between the two listings is in neither: a read that covers both at once, and
+  // leaves deleted ones out, tells it from a gone one (it also lists descendants, so only for misses).
+  const missed = threadIds.filter((id) => !listed.has(id));
+  const unlisted = new Set<string>();
+  if (missed.length > 0) {
+    const { threads } = await bb.sdk.threads.experimental_listDescendants({ threadIds: missed, includeArchived: true, includeHidden: true });
+    for (const { threadId } of threads) unlisted.add(threadId);
+  }
+  return { found, unlisted };
+}
+
+// Links of the given threads (at most THREAD_IDS_PER_READ), archived and hidden ones included; null for
+// a thread that is gone. Throws when a read fails.
+async function readLinks(bb: BbPluginApi, threadIds: readonly string[]): Promise<Map<string, ThreadLinks | null>> {
+  const { found, unlisted } = await listLinks(bb, threadIds);
+  const links = new Map(threadIds.map((id) => [id, found.get(id) ?? null]));
+  const rows = await Promise.all([...unlisted].map((threadId) => bb.sdk.threads.get({ threadId })));
+  for (const row of rows) links.set(row.id, liveLinks(row));
+  return links;
 }
 
 // The given threads that still exist, archived and hidden ones included. Throws when a read fails.
 export async function existingThreadIds(bb: BbPluginApi, threadIds: readonly string[]): Promise<Set<string>> {
   const existing = new Set<string>();
   for (let i = 0; i < threadIds.length; i += THREAD_IDS_PER_READ) {
-    for (const [id, links] of await readLinks(bb, threadIds.slice(i, i + THREAD_IDS_PER_READ))) if (links) existing.add(id);
-  }
-  // A thread unarchived between the archived and the unarchived listing is in neither, so a miss is
-  // confirmed by a read that covers both at once (it also lists descendants, so it runs on misses only).
-  const missed = threadIds.filter((id) => !existing.has(id));
-  for (let i = 0; i < missed.length; i += THREAD_IDS_PER_READ) {
-    const { threads } = await bb.sdk.threads.experimental_listDescendants({
-      threadIds: missed.slice(i, i + THREAD_IDS_PER_READ),
-      includeArchived: true,
-      includeHidden: true,
-    });
-    for (const thread of threads) existing.add(thread.threadId);
+    const { found, unlisted } = await listLinks(bb, threadIds.slice(i, i + THREAD_IDS_PER_READ));
+    for (const [id, links] of found) if (links) existing.add(id);
+    for (const id of unlisted) existing.add(id);
   }
   return existing;
 }
@@ -203,8 +229,10 @@ export async function unaffiliatedOwners(
     }
     if (missing.size === 0) {
       const inherited = resolved.flatMap(({ botId, chain }) => (botId ? chain.map((threadId) => ({ threadId, botId })) : []));
-      if (store.bindThreads(inherited)) publish();
-      return new Map(resolved.map(({ threadId, botId }) => [threadId, botId]));
+      if (store.inheritBindings(inherited)) publish();
+      // A thread bound meanwhile kept that binding, and that is its owner.
+      const stored = new Map(store.allBindings().map((b) => [b.threadId, b.botId]));
+      return new Map(resolved.map(({ threadId, botId }) => [threadId, stored.get(threadId) ?? botId]));
     }
     const ids = [...missing];
     for (let i = 0; i < ids.length; i += THREAD_IDS_PER_READ) {
@@ -242,9 +270,10 @@ export async function resolveThreadBot(
   bb: BbPluginApi,
   store: BotStore,
   threadId: string,
+  publish: () => void,
   ensureProjectMaterialized = false,
 ): Promise<ResolvedBotTarget | null> {
-  const unaffiliatedId = await resolveUnaffiliatedOwner(bb, store, threadId, true);
+  const unaffiliatedId = await resolveUnaffiliatedOwner(bb, store, threadId, publish);
   if (unaffiliatedId) {
     const bot = store.readUnaffiliatedBot(unaffiliatedId);
     if (bot) return { kind: "unaffiliated", bot };
@@ -497,7 +526,7 @@ export async function sendBotMessage(
 
   const resolvedTarget = await findBotTarget(bb, store, params.target);
   const senderBot = params.senderThreadId
-    ? (await resolveThreadBot(bb, store, params.senderThreadId, false))?.bot ?? null
+    ? (await resolveThreadBot(bb, store, params.senderThreadId, publish))?.bot ?? null
     : null;
   const sender = params.senderThreadId ? { threadId: params.senderThreadId, bot: senderBot } : null;
   const framed = frameBotMessage(sender, body);
@@ -519,7 +548,7 @@ export async function sendBotMessage(
     if (existing.archivedAt !== null || existing.deletedAt !== null) {
       throw new Error("Target thread is archived or deleted.");
     }
-    const owner = await resolveThreadBot(bb, store, params.threadId, false);
+    const owner = await resolveThreadBot(bb, store, params.threadId, publish);
     if (!owner || owner.bot.id !== targetBot.id) {
       throw new Error(`Thread ${params.threadId} does not belong to bot ${targetBot.name} (${targetBot.id}).`);
     }

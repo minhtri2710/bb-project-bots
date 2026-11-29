@@ -10,8 +10,9 @@ type Inbox = Pick<ReturnType<typeof createInboxService>, "openQuestionThreadIds"
 // compaction backups of bots whose file is gone. IDs are
 // taken before the reads: a thread ID the host no longer has cannot come back. Fails closed: when any
 // read fails it throws before forgetting anything.
-// shortcut: every tick re-reads every thread ID the state names (4 listings per 200 IDs); keep a
-// last-checked mark per ID if the host's request count shows up.
+// shortcut: every tick re-reads every thread ID the state names (per 200 IDs: one or two listings, and
+// one more read for the ones both leave out); keep a last-checked mark per ID if the host's request
+// count shows up.
 // Bot state of a deleted project stays (its pin, last use, Dream time): a project bot's ID is its path's
 // hash and comes back with a project added at that path, so no read tells that a bot is gone, and
 // forgetting a live bot's pin would let the sweep delete its project.

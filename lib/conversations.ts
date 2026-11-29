@@ -8,31 +8,6 @@ export function isWorking(thread: PluginSidebarThread): boolean {
   return WORKING_INDICATORS.has(thread.indicator) || Object.values(thread.activity).some((count) => count > 0);
 }
 
-// Ownership is explicit (or inherited from the nearest bound ancestor), never
-// inferred from a project: several independent bots can link the same project.
-export function conversationOwners(
-  threads: readonly PluginSidebarThread[],
-  bindings: readonly { threadId: string; botId: string }[],
-  /** Threads the user set to "No bot": inheritance stops there. */
-  detached: ReadonlySet<string> = new Set(),
-): Map<string, string> {
-  const direct = new Map(bindings.map(({ threadId, botId }) => [threadId, botId]));
-  const byId = new Map(threads.map((thread) => [thread.id, thread]));
-  const owners = new Map<string, string>();
-  for (const thread of threads) {
-    let id: string | null = thread.id;
-    const visited = new Set<string>();
-    while (id && !visited.has(id)) {
-      visited.add(id);
-      const owner = direct.get(id);
-      if (owner) { owners.set(thread.id, owner); break; }
-      if (detached.has(id)) break;
-      id = byId.get(id)?.parentThreadId ?? null;
-    }
-  }
-  return owners;
-}
-
 function buildConversationTree(threads: readonly PluginSidebarThread[], mainThreadId: string | null, activeThreadId: string | null) {
   const rows = threads.filter((thread) => !thread.isArchived && !thread.isHidden && thread.id !== mainThreadId);
   const byId = new Map(rows.map((thread) => [thread.id, thread]));

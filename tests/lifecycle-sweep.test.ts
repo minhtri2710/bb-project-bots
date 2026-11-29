@@ -30,6 +30,9 @@ function makeFakeBb(options: {
   archivedThreads?: Array<Record<string, unknown>>;
   projects?: Array<Record<string, unknown>>;
   failList?: (args: { archived?: boolean; projectId?: string; offset?: number; threadIds?: string[]; limit?: number }) => boolean;
+  // Threads the listings leave out while they still exist (unarchived between two listings)
+  unlisted?: string[];
+  failGet?: boolean;
 }) {
   const hostRow = (t: Record<string, unknown>) => ({ pinnedAt: null, lastReadAt: null, latestAttentionAt: 0, ...t });
   options = {
@@ -63,6 +66,7 @@ function makeFakeBb(options: {
                 (!args.projectId || t.projectId === args.projectId) &&
                 (!args.parentThreadId || t.parentThreadId === args.parentThreadId) &&
                 (!args.threadIds || args.threadIds.includes(t.id as string)) &&
+                !options.unlisted?.includes(t.id as string) &&
                 (args.includeHidden || t.visibility !== "hidden"),
             );
             const offset = args.offset ?? 0;
@@ -70,6 +74,18 @@ function makeFakeBb(options: {
             return matching.slice(offset, offset + Math.min(args.limit ?? 50, 200));
           },
         ),
+        // Like the host: the listed threads that exist and are not deleted, archived and hidden ones included
+        experimental_listDescendants: vi.fn(async ({ threadIds }: { threadIds: string[] }) => ({
+          threads: [...(options.activeThreads ?? []), ...(options.archivedThreads ?? [])]
+            .filter((t) => threadIds.includes(t.id as string) && t.deletedAt == null)
+            .map((t) => ({ threadId: t.id as string, descendantIds: [] })),
+        })),
+        get: vi.fn(async ({ threadId }: { threadId: string }) => {
+          if (options.failGet) throw new Error("thread read unavailable");
+          const found = [...(options.activeThreads ?? []), ...(options.archivedThreads ?? [])].find((t) => t.id === threadId);
+          if (!found) throw new Error(`Missing thread ${threadId}`);
+          return found;
+        }),
         archive,
         delete: deleteThread,
       },
@@ -585,14 +601,17 @@ describe("runLifecycleSweep", () => {
     it("groups a root under the coordinator up its parent links, and keeps a root whose owner cannot be read", async () => {
       const child = idle("thr_child", "proj_1", { updatedAt: now - 30 * DAY_MS, parentThreadId: "thr_parent" });
       const parent = idle("thr_parent", "proj_1", { updatedAt: now - 30 * DAY_MS, archivedAt: now - DAY_MS, parentThreadId: "thr_grand" });
-      // failRead: which owner read of the parent fails (0: grouping, 1: the re-check before archiving); the
-      // re-check's single-row visibility read of the parent (limit 1) still succeeds
-      const cases: Array<[string, string[], { bindParent: boolean; failRead?: number; parentGone?: boolean; parentDeleted?: boolean }]> = [
+      // failRead: which read of the parent fails (0: the owner read when grouping, 2: the owner read in the
+      // re-check before archiving; read 1, the re-check's visibility read, still succeeds)
+      const cases: Array<[string, string[], { bindParent: boolean; failRead?: number; parentGone?: boolean; parentDeleted?: boolean; parentUnlisted?: boolean; failGet?: boolean }]> = [
         // The child is its coordinator's only regular thread, so it is that owner's newest root
         // The walk passes through the archived parent, so its links must be read from the archived list
         ["coordinator owns the archived parent's parent", [], { bindParent: true }],
+        // Unarchived between the unarchived and the archived listing, the parent still passes its owner down
+        ["parent is in neither listing", [], { bindParent: true, parentUnlisted: true }],
+        ["parent is in neither listing and cannot be read", [], { bindParent: false, parentUnlisted: true, failGet: true }],
         ["parent cannot be read when grouping", [], { bindParent: false, failRead: 0 }],
-        ["parent cannot be read when re-checking", [], { bindParent: false, failRead: 1 }],
+        ["parent cannot be read when re-checking", [], { bindParent: false, failRead: 2 }],
         // Control: a readable parent with no coordinator leaves the child the project bot's, behind its newest
         ["no coordinator up the links", ["thr_child"], { bindParent: false }],
         // A deleted parent ends the walk like a root: the child is the project bot's
@@ -600,7 +619,7 @@ describe("runLifecycleSweep", () => {
         // Also when the host still returns the deleted row: the coordinator above it no longer owns the child
         ["parent row is marked deleted", ["thr_child"], { bindParent: true, parentDeleted: true }],
       ];
-      for (const [name, archived, { bindParent, failRead, parentGone, parentDeleted }] of cases) {
+      for (const [name, archived, { bindParent, failRead, parentGone, parentDeleted, parentUnlisted, failGet }] of cases) {
         let parentReads = 0;
         const store = createBotStore(mkdtempSync(join(tmpdir(), "pb-life-")));
         if (bindParent) {
@@ -615,7 +634,9 @@ describe("runLifecycleSweep", () => {
           activeThreads: [child, idle("thr_newest", "proj_1")],
           archivedThreads: parentGone ? [] : [parentDeleted ? { ...parent, deletedAt: now - DAY_MS } : parent],
           failList: (args) =>
-            !!args.threadIds?.includes("thr_parent") && args.archived === false && args.limit !== 1 && parentReads++ === failRead,
+            !!args.threadIds?.includes("thr_parent") && args.archived === false && parentReads++ === failRead,
+          ...(parentUnlisted ? { unlisted: ["thr_parent"] } : {}),
+          failGet,
         });
         const summary = await runLifecycleSweep(bb, store, { ...BASE_SETTINGS, autoArchiveSettled: true }, () => {}, now);
         expect(summary.archivedThreads, name).toEqual(archived);

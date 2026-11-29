@@ -794,6 +794,69 @@ describe("bb-project-bots server", () => {
     return { chief, chiefThread, inspect, tell };
   }
 
+  it("a message waits when its thread's owner cannot be read, instead of starting under the project bot", async () => {
+    const ctx = await setup();
+    const { host, threads, listThreads, personal } = ctx;
+    const { chief, chiefThread } = await setupCoordinatorThread(ctx);
+    threads.set("thr_child", makeThreadResponse({ id: "thr_child", projectId: personal.id, parentThreadId: chiefThread.id }));
+    const dispatch = () =>
+      host.harness.registrations.hooks["message.dispatch"]!(
+        makeMessageDispatchHookContext({ thread: { id: "thr_child", projectId: personal.id }, input: { blocks: [] } }),
+      );
+    const ownerOf = async (threadId: string) =>
+      ((await host.harness.behavior.callRpc("sidebar_state", null)) as { threadBindings: Array<{ threadId: string; botId: string }> }).threadBindings.find(
+        (b) => b.threadId === threadId,
+      )?.botId;
+
+    const unavailable = async () => {
+      throw new Error("host unavailable");
+    };
+    host.harness.sdk.stub("threads.list", unavailable as never);
+    host.harness.sdk.stub("threads.get", unavailable as never);
+    expect(await dispatch()).toMatchObject({ action: "wait" });
+    expect(await ownerOf("thr_child")).toBeUndefined();
+
+    // thread.created cannot read it either: it leaves the owner to the first dispatch instead of failing,
+    // and leaves the coordinator the user staged to the thread they compose
+    const scout = (await host.harness.behavior.callRpc("bot_create_unaffiliated", {
+      name: "Scout",
+      role: "Coordinator",
+      avatar: { color: "#6d5efc", shape: "blob", expression: "curious", motion: "calm" },
+    })) as BotRecordDto;
+    await host.harness.behavior.callRpc("stage_compose_start", { botId: scout.id });
+    const created = await host.harness.behavior.emitThreadEvent("thread.created", { thread: threads.get("thr_child")! });
+    expect(created.errors).toEqual([]);
+    expect(await ownerOf("thr_child")).toBeUndefined();
+    // nor hands a thread to its project's bot
+    threads.set("thr_alpha_child", makeThreadResponse({ id: "thr_alpha_child", projectId: ctx.alpha.id, parentThreadId: chiefThread.id }));
+    await host.harness.behavior.emitThreadEvent("thread.created", { thread: threads.get("thr_alpha_child")! });
+    const used = ((await host.harness.behavior.callRpc("sidebar_state", null)) as { lastUsedAt: Array<{ botId: string }> }).lastUsedAt;
+    expect(used.map((u) => u.botId)).not.toContain(`projbot_${projectBotHash("/work/alpha")}`);
+    // A composed root inherits nothing, so it is the staged coordinator's, read or not
+    threads.set("thr_composed", makeThreadResponse({ id: "thr_composed", projectId: personal.id }));
+    await host.harness.behavior.emitThreadEvent("thread.created", { thread: threads.get("thr_composed")! });
+    expect(await ownerOf("thr_composed")).toBe(scout.id);
+
+    // A live thread takes one listing per step: none of archived threads
+    const lists: Array<{ archived?: boolean }> = [];
+    host.harness.sdk.stub("threads.list", (async (args: Parameters<typeof listThreads>[0]) => {
+      lists.push(args ?? {});
+      return listThreads(args);
+    }) as never);
+    expect(await dispatch()).toEqual({ action: "proceed" });
+    expect(await ownerOf("thr_child")).toBe(chief.id);
+    expect(lists.filter((args) => args.archived)).toEqual([]);
+
+    // A side chat no walk has stored yet is configured as its source's coordinator
+    const sideChat = await host.harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_side", sourceThreadId: chiefThread.id },
+        project: { id: personal.id, kind: "personal", name: personal.name },
+      }),
+    );
+    expect(sideChat.tools.map((t) => t.name)).toContain("update_memory_state");
+  });
+
   it("finds a bot's threads past the first page of the thread list", async () => {
     const ctx = await setup();
     const { alpha, beta, threads, sendMock, spawnMock } = ctx;
@@ -1644,13 +1707,19 @@ describe("bb-project-bots server", () => {
     for (const botId of [alphaBot, chief.id, "not a bot"]) expect(existsSync(backup(botId)), botId).toBe(true);
   });
 
-  it("reconcile keeps a thread the listings miss while it is unarchived", async () => {
+  it("reconcile keeps a thread the listings miss while it is unarchived, and still forgets a deleted one", async () => {
     const { alpha, threads, listThreads, host, rootDir } = await setup();
     threads.set("thr_kept", makeThreadResponse({ id: "thr_kept", projectId: alpha.id }));
-    await host.harness.behavior.callRpc("thread_settle_set", { threadId: "thr_kept", settled: true });
-    // Unarchived between the unarchived and the archived listing, so in neither
+    threads.set("thr_gone", makeThreadResponse({ id: "thr_gone", projectId: alpha.id }));
+    for (const threadId of ["thr_kept", "thr_gone"]) await host.harness.behavior.callRpc("thread_settle_set", { threadId, settled: true });
+    threads.delete("thr_gone");
+    // Unarchived between the unarchived and the archived listing, so in neither; telling that it exists
+    // takes no further read of it
     host.harness.sdk.stub("threads.list", (async (args: Parameters<typeof listThreads>[0]) =>
       (await listThreads(args)).filter((t) => t.id !== "thr_kept")) as never);
+    host.harness.sdk.stub("threads.get", (async () => {
+      throw new Error("host unavailable");
+    }) as never);
     await host.harness.runSchedule("lifecycle-sweep");
     const settled = (JSON.parse(readFileSync(join(rootDir, ".state.json"), "utf8")) as { settledThreads: object }).settledThreads;
     expect(Object.keys(settled)).toEqual(["thr_kept"]);

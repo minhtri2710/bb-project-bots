@@ -211,7 +211,7 @@ export function createInboxService(
 
   async function resolveBotSummary(threadId: string): Promise<BotSummary | null> {
     try {
-      const resolved = await resolveThreadBot(bb, store, threadId, false);
+      const resolved = await resolveThreadBot(bb, store, threadId, publishSidebar);
       if (!resolved) return null;
       return {
         id: resolved.bot.id,
