@@ -260,9 +260,10 @@ export function InboxPage({ subPath }: PluginNavPanelProps) {
 
   const handleAnswer = useCallback(
     async (messageId: number, reply: ReplyInput) => {
-      optimisticResolveInboxItem(messageId, "answered");
+      // Resolve only after the RPC succeeds: a failed call keeps its card mounted so the card shows the error.
       try {
         await rpc.call("answer_message", { messageId, ...reply });
+        optimisticResolveInboxItem(messageId, "answered");
       } finally {
         void refresh();
       }
@@ -272,9 +273,9 @@ export function InboxPage({ subPath }: PluginNavPanelProps) {
 
   const handleDismiss = useCallback(
     async (messageId: number) => {
-      optimisticResolveInboxItem(messageId, "dismissed");
       try {
         await rpc.call("dismiss_message", { messageId });
+        optimisticResolveInboxItem(messageId, "dismissed");
       } finally {
         void refresh();
       }

@@ -22,6 +22,7 @@ import { assignmentFrom, findBotTarget, reportBackInput, resolveThreadBot, sendB
 const NOT_OPEN = "These questions are no longer open";
 const THREAD_ID_RE = /^thr_[a-zA-Z0-9_-]+$/;
 const META_REFRESH_TTL_MS = 60_000;
+const BEING_DELIVERED = "This question's answer is being delivered";
 
 type DbRow = {
   id: number;
@@ -192,7 +193,7 @@ export function createInboxService(
   const updateAnswerStmt = db.prepare(`
     UPDATE inbox_messages
     SET state = 'answered', answer_text = ?, resolved_at = ?
-    WHERE id = ? AND state = 'open'
+    WHERE id = ? AND state IN ('open', 'dismissed')
   `);
   const updateDismissStmt = db.prepare(`
     UPDATE inbox_messages
@@ -411,8 +412,16 @@ export function createInboxService(
     return result;
   }
 
+  // Questions whose answer is being sent. The row stays open until the thread has the answer, so a failed
+  // send or a restart mid-send never records an answer the thread did not get; this set refuses a second
+  // answer or an agent's dismissal meanwhile and hides the question from the thread's instructions.
+  // Deliberately in memory (one plugin process owns the database): after a restart nobody knows whether
+  // an interrupted send arrived, and reopening the question risks a duplicate answer where a persisted lock
+  // would risk a lost one.
+  const delivering = new Set<number>();
+
   function openQuestionsInstruction(threadId: string): string | null {
-    const openRows = listOpenByThreadStmt.all(threadId) as DbRow[];
+    const openRows = (listOpenByThreadStmt.all(threadId) as DbRow[]).filter((row) => !delivering.has(row.id));
     if (openRows.length === 0) return null;
     const now = Date.now();
     const lines = openRows.map((row) => {
@@ -427,45 +436,61 @@ export function createInboxService(
     reply: ReplyInput,
   ): Promise<InboxMessage> {
     checkReply(reply);
-    const now = Date.now();
-    const tx = db.transaction(() => {
-      const existing = getByIdStmt.get(messageId) as DbRow | undefined;
-      if (!existing || existing.state !== "open") {
-        throw new Error(NOT_OPEN);
-      }
-      const message = rowToMessage(existing);
-      const formatted = replyText(reply, message.query ?? []);
-      const res = updateAnswerStmt.run(formatted, now, messageId);
-      if (res.changes !== 1) {
-        throw new Error(NOT_OPEN);
-      }
-      const updated = getByIdStmt.get(messageId) as DbRow;
-      return { updated: rowToMessage(updated), formatted };
-    });
+    const existing = getByIdStmt.get(messageId) as DbRow | undefined;
+    if (!existing || existing.state !== "open") throw new Error(NOT_OPEN);
+    if (delivering.has(messageId)) throw new Error(BEING_DELIVERED);
+    const message = rowToMessage(existing);
+    const formatted = replyText(reply, message.query ?? []);
+    const coordinator = store.assignedBy(message.threadId);
+    const deliveryText = `Answer to message #${message.id}:\n\n${formatted}`;
 
-    const { updated, formatted } = tx();
-
-    bb.realtime.publish(INBOX_REALTIME_CHANNEL, {
-      kind: "answered",
-      messageId: updated.id,
-      threadId: updated.threadId,
-    });
-
-    const coordinator = store.assignedBy(updated.threadId);
-    const deliveryText = `Answer to message #${updated.id}:\n\n${formatted}`;
-    try {
-      await bb.sdk.threads.send({
-        threadId: updated.threadId,
-        mode: "auto",
-        input: [{ type: "text", text: deliveryText, mentions: [] }, ...(coordinator ? [reportBackInput(coordinator)] : [])],
-      });
-    } catch (error) {
-      bb.log.warn(
-        `Failed to deliver inbox answer #${updated.id} to thread ${updated.threadId}: ${error instanceof Error ? error.message : String(error)}`,
+    // The question is answered once the host accepted the answer; "queued" counts, since the answer then
+    // waits in the thread's own queue. A dismissal made while it was sent gives way: the thread has the answer.
+    // The lock is held until the send settles and is kept when the thread got the answer but recording it
+    // failed, so the question cannot be answered twice (the user can still dismiss it). shortcut: a send
+    // that never settles keeps it locked until the plugin restarts, and the card that sent it stays in
+    // "sending", so the user dismisses it from the Inbox after a reload; threads.send takes no AbortSignal.
+    delivering.add(messageId);
+    const result = await Promise.resolve()
+      .then(() =>
+        bb.sdk.threads.send({
+          threadId: message.threadId,
+          mode: "auto",
+          input: [{ type: "text", text: deliveryText, mentions: [] }, ...(coordinator ? [reportBackInput(coordinator)] : [])],
+        }),
+      )
+      .then(
+        () => {
+          try {
+            updateAnswerStmt.run(formatted, Date.now(), messageId);
+            return { recorded: true as const };
+          } catch (recordError) {
+            return { recordError };
+          }
+        },
+        (sendError: unknown) => ({ sendError }),
       );
+    if (!("recordError" in result)) delivering.delete(messageId);
+    const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+    if ("sendError" in result) {
+      const reason = reasonOf(result.sendError);
+      bb.log.warn(`Failed to deliver inbox answer #${message.id} to thread ${message.threadId}: ${reason}`);
+      let state: DbRow["state"] | undefined;
+      try {
+        state = (getByIdStmt.get(messageId) as DbRow | undefined)?.state;
+      } catch {
+        // the send error is the one to report
+      }
+      const now = state === "open" ? " The question is still open." : state === "dismissed" ? " The question was dismissed." : "";
+      throw new Error(`Could not deliver the answer to thread ${message.threadId}: ${reason}.${now}`);
     }
-
-    return updated;
+    if ("recordError" in result) {
+      const reason = reasonOf(result.recordError);
+      bb.log.error(`Inbox answer #${message.id} reached thread ${message.threadId} but was not recorded: ${reason}`);
+      throw new Error(`The answer reached thread ${message.threadId}, but recording it failed: ${reason}. Do not answer it again.`);
+    }
+    bb.realtime.publish(INBOX_REALTIME_CHANNEL, { kind: "answered", messageId, threadId: message.threadId });
+    return rowToMessage(getByIdStmt.get(messageId) as DbRow);
   }
 
   // ownerThreadId restricts dismissal to questions asked by that thread (agent callers).
@@ -479,6 +504,8 @@ export function createInboxService(
       if (!existing || existing.state !== "open") {
         throw new Error(NOT_OPEN);
       }
+      // The user may dismiss while an answer is sent, the way out of a send that does not settle.
+      if (ownerThreadId !== undefined && delivering.has(messageId)) throw new Error(BEING_DELIVERED);
       const res = updateDismissStmt.run(now, messageId);
       if (res.changes !== 1) {
         throw new Error(NOT_OPEN);

@@ -558,7 +558,9 @@ export function AnswerCard({
   onAnswer: (reply: ReplyInput) => Promise<void>;
   onDismiss: () => Promise<void>;
 }) {
-  const questions = useMemo(() => message.query ?? [], [message.query]);
+  // Keyed on content: a refetch hands over a new array, which must not reset the card (and its error).
+  const queryKey = JSON.stringify(message.query ?? []);
+  const questions = useMemo(() => JSON.parse(queryKey) as Question[], [queryKey]);
   const storageKey = cardKey(message.id);
 
   const [state, setState] = useState<CardState>(() =>

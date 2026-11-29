@@ -1053,6 +1053,128 @@ describe("bb-project-bots server", () => {
     expect(JSON.stringify(again)).toContain("no longer open");
   });
 
+  async function setupAskedQuestion() {
+    const ctx = await setup();
+    ctx.threads.set("thr_asker", makeThreadResponse({ id: "thr_asker", projectId: ctx.alpha.id }));
+    ctx.host.harness.sdk.stub("threads.timeline", async () => ({ items: [] }) as never);
+    const asked = JSON.parse(
+      String(
+        await ctx.host.harness.behavior.callAgentTool(
+          "message",
+          { text: "**Ship it?**", query: [{ text: "Ship now?", kind: "confirm" }] },
+          { threadId: "thr_asker", projectId: ctx.alpha.id },
+        ),
+      ),
+    ) as { id: number };
+    const stateOf = async () =>
+      ((await ctx.host.harness.behavior.callRpc("get_message", { messageId: asked.id })) as { message: { state: string; answerText: string | null } })
+        .message;
+    const answer = (text: string) => ctx.host.harness.behavior.callRpc("answer_message", { messageId: asked.id, text });
+    const kinds = () => ctx.host.harness.inspection.realtimeSignals.map((signal) => (signal.payload as { kind?: string }).kind);
+    return { ...ctx, asked, stateOf, answer, kinds };
+  }
+
+  it("an Inbox answer that cannot be delivered fails and leaves the question open", async () => {
+    const { sendMock, stateOf, answer, kinds } = await setupAskedQuestion();
+
+    sendMock.mockRejectedValueOnce(new Error("send failed"));
+    // The user is told the question is still open, so answering again is safe
+    await expect(answer("Yes")).rejects.toThrow(/still open/);
+    expect(await stateOf()).toMatchObject({ state: "open", answerText: null });
+    expect(kinds()).not.toContain("answered");
+
+    const sendsBefore = sendMock.mock.calls.length;
+    await answer("Yes");
+    expect(await stateOf()).toMatchObject({ state: "answered" });
+    expect(sendMock).toHaveBeenCalledTimes(sendsBefore + 1);
+    expect(kinds()).toContain("answered");
+  });
+
+  it("an Inbox question the user dismisses while its answer is sent is answered when the send lands", async () => {
+    const { host, sendMock, asked, stateOf, answer } = await setupAskedQuestion();
+    let land!: () => void;
+    sendMock.mockImplementationOnce(() => new Promise((resolve) => (land = () => resolve({ ok: true as const, delivery: "sent" as const }))));
+
+    const pending = answer("Yes");
+    await vi.waitFor(() => expect(sendMock).toHaveBeenCalledTimes(1));
+    await host.harness.behavior.callRpc("dismiss_message", { messageId: asked.id });
+    expect(await stateOf()).toMatchObject({ state: "dismissed" });
+    land();
+    // The thread has the answer, so the record says so
+    await expect(pending).resolves.toMatchObject({ message: { state: "answered", answerText: "Yes" } });
+    expect(await stateOf()).toMatchObject({ state: "answered", answerText: "Yes" });
+  });
+
+  it("an Inbox answer whose send fails after the user dismissed the question reports it dismissed", async () => {
+    const { host, sendMock, asked, stateOf, answer } = await setupAskedQuestion();
+    let fail!: () => void;
+    sendMock.mockImplementationOnce(() => new Promise((_, reject) => (fail = () => reject(new Error("send failed")))));
+
+    const pending = answer("Yes");
+    await vi.waitFor(() => expect(sendMock).toHaveBeenCalledTimes(1));
+    await host.harness.behavior.callRpc("dismiss_message", { messageId: asked.id });
+    fail();
+    await expect(pending).rejects.toThrow(/was dismissed/);
+    expect(await stateOf()).toMatchObject({ state: "dismissed", answerText: null });
+  });
+
+  it("an Inbox send that throws synchronously does not leave the question locked", async () => {
+    const { sendMock, stateOf, answer } = await setupAskedQuestion();
+    sendMock.mockImplementationOnce(() => {
+      throw new Error("bridge down");
+    });
+    await expect(answer("First")).rejects.toThrow();
+    await answer("Second");
+    expect(await stateOf()).toMatchObject({ state: "answered", answerText: "Second" });
+  });
+
+  it("an Inbox answer the thread got but that could not be recorded keeps the question locked", async () => {
+    const { alpha, host, sendMock, asked, stateOf, answer } = await setupAskedQuestion();
+    host.bb.storage
+      .database()
+      .exec("CREATE TRIGGER fail_answer BEFORE UPDATE ON inbox_messages BEGIN SELECT RAISE(ABORT, 'disk error'); END");
+
+    await expect(answer("Yes")).rejects.toThrow(/Do not answer it again/);
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(await stateOf()).toMatchObject({ state: "open" });
+    // The thread already has the answer: no second delivery, and it is not listed as unanswered
+    await expect(answer("Yes")).rejects.toThrow();
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(host.harness.registrations.instructionProvider!({ threadId: "thr_asker", projectId: alpha.id }) ?? "").not.toContain(
+      `message #${asked.id}:`,
+    );
+    // The user can still clear it from the Inbox
+    host.bb.storage.database().exec("DROP TRIGGER fail_answer");
+    await host.harness.behavior.callRpc("dismiss_message", { messageId: asked.id });
+    expect(await stateOf()).toMatchObject({ state: "dismissed" });
+  });
+
+  it("keeps an Inbox question open while its answer is sent and refuses a second answer or a dismissal", async () => {
+    const { alpha, host, sendMock, asked, stateOf, answer } = await setupAskedQuestion();
+    const instructions = async () => host.harness.registrations.instructionProvider!({ threadId: "thr_asker", projectId: alpha.id }) ?? "";
+    const listedLine = `message #${asked.id}:`;
+    expect(await instructions()).toContain(listedLine);
+    let release: (() => void) | undefined;
+    sendMock.mockImplementationOnce(
+      () => new Promise((resolve) => (release = () => resolve({ ok: true as const, delivery: "sent" as const }))),
+    );
+
+    const first = answer("Yes");
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    const listed = (await host.harness.behavior.callRpc("inbox_list", { includeResolvedToday: true })) as { open: Array<{ id: number }> };
+    expect(listed.open.map((m) => m.id)).toContain(asked.id);
+    // The thread receiving the answer is not told the question is still unanswered
+    expect(await instructions()).not.toContain(listedLine);
+    await expect(answer("No")).rejects.toThrow();
+    await host.harness.behavior.callAgentTool("dismiss_message", { messageId: asked.id }, { threadId: "thr_asker", projectId: alpha.id });
+    expect(await stateOf()).toMatchObject({ state: "open" });
+
+    release!();
+    await first;
+    expect(await stateOf()).toMatchObject({ state: "answered", answerText: "Yes" });
+    expect(sendMock).toHaveBeenCalledTimes(1);
+  });
+
   it("special_thread tool: project bots manage only their own Special threads; coordinators manage any project bot's", async () => {
     const { alpha, beta, threads, host, spawnMock } = await setup();
     const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;
