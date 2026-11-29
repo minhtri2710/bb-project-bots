@@ -462,7 +462,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         "List all available bots (both unaffiliated coordinator bots and every project's automatic project bot) with their IDs, names, project paths, and activity status.",
       parameters: listBotsToolSchema,
       execute: async (input) => {
-        const bots = await listAllBots(bb, store);
+        const bots = await listAllBots(bb, store, publish);
         const filter = input.kind ?? "all";
         const filtered = filter === "all" ? bots : bots.filter((b) => b.kind === filter);
         return JSON.stringify({ bots: filtered, total: filtered.length });
@@ -476,7 +476,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         "Inspect another bot's active/recent threads, recent conversation turns, AND all queued follow-up messages so you have full context and avoid redundant re-steering.",
       parameters: inspectBotToolSchema,
       execute: async (input) => {
-        const result = await inspectBot(bb, store, input.target, input.threadLimit ?? 5);
+        const result = await inspectBot(bb, store, input.target, publish, input.threadLimit ?? 5);
         return JSON.stringify(result);
       },
     });
@@ -625,7 +625,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           }
           const json = rest.includes("--json");
           if (sub === "list") {
-            const bots = await listAllBots(bb, store);
+            const bots = await listAllBots(bb, store, publish);
             if (json) return { exitCode: 0, stdout: JSON.stringify({ bots, total: bots.length }) };
             const lines = [
               "BOT ID\tKIND\tNAME\tSTATUS\tDEFAULT THREAD\tPROJECT PATH",
@@ -638,7 +638,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           if (sub === "inspect") {
             const selector = rest.find((arg) => !arg.startsWith("--"));
             if (!selector) return { exitCode: 1, stderr: `Usage:\n${CLI_USAGE}` };
-            const info = await inspectBot(bb, store, selector);
+            const info = await inspectBot(bb, store, selector, publish);
             if (json) return { exitCode: 0, stdout: JSON.stringify(info) };
             const lines = [
               `${info.name} (${info.id}, ${info.kind}) — status: ${info.status}, queued follow-ups: ${info.totalQueuedFollowUps}`,
@@ -702,6 +702,11 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
     });
 
     // @ mentions for project bots, unaffiliated bots, and ONLY the current project's own Special threads
+    // Mentions need only the bots themselves, not their threads.
+    const botRecords = async () => [
+      ...store.listUnaffiliatedBots(),
+      ...(await listStandardProjects(bb)).map((project) => store.readProjectBot(project)),
+    ];
     bb.ui.registerMentionProvider({
       id: "project-bots",
       label: "Project Bots",
@@ -709,7 +714,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       async search({ trigger, query, projectId }) {
         if (trigger !== "@") return [];
         const needle = query.trim().toLowerCase();
-        const bots = await listAllBots(bb, store);
+        const bots = await botRecords();
         const items: Array<{ id: string; title: string; subtitle: string; icon: string }> = [];
 
         // Include ONLY the current project's own Special threads (never leak other projects' Special threads)
@@ -765,8 +770,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
             ].join("\n"),
           };
         }
-        const bots = await listAllBots(bb, store);
-        const bot = bots.find((b) => b.id === itemId);
+        const bot = (await botRecords()).find((b) => b.id === itemId);
         if (!bot) throw new Error(`Bot ${itemId} not found.`);
         return {
           context: [

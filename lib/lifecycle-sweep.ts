@@ -2,7 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { PluginSettingsDto } from "../contract";
 import type { BotStore } from "./bot-store";
 import { DAY_MS, HOUR_MS } from "./completion";
-import { listStandardProjects } from "./messaging";
+import { isVisibleLive, listAllThreads, listStandardProjects, unaffiliatedOwners } from "./messaging";
 import { mostRecentRootId } from "./thread-order";
 
 export type LifecycleSweepSummary = {
@@ -15,6 +15,7 @@ type ThreadLike = {
   id: string;
   projectId: string;
   parentThreadId?: string | null;
+  sourceThreadId?: string | null;
   status?: string;
   archivedAt?: number | null;
   deletedAt?: number | null;
@@ -51,30 +52,6 @@ function isUnread(thread: ThreadLike): boolean {
 
 const freshSpecialIds = (store: BotStore) => new Set(store.allSpecialThreads().map((s) => s.threadId));
 
-const PAGE_SIZE = 500;
-// shortcut: past MAX_ROWS a step fails closed on every sweep; process page by page if a host gets there.
-const MAX_ROWS = 100_000;
-
-// Reads every page so archive/delete decisions never rest on a truncated list. Advances by the rows
-// actually returned and stops only on an empty page, so a host-side cap below PAGE_SIZE cannot end it
-// early. Throws on any failed or runaway read so callers fail closed. Offset paging is not a snapshot
-// (a row can shift into the next page and repeat, so rows are keyed by id): destructive callers
-// re-check their target right before acting.
-async function listAllThreads(
-  bb: BbPluginApi,
-  args: { archived: boolean; projectId?: string; parentThreadId?: string; includeHidden?: boolean },
-): Promise<ThreadLike[]> {
-  const byId = new Map<string, ThreadLike>();
-  for (let offset = 0; ; ) {
-    const rows = (await bb.sdk.threads.list({ ...args, limit: PAGE_SIZE, offset })) as ThreadLike[];
-    if (rows.length === 0) return [...byId.values()];
-    offset += rows.length;
-    if (offset > MAX_ROWS) throw new Error(`more than ${MAX_ROWS} threads`);
-    for (const row of rows) byId.set(row.id, row);
-  }
-}
-
-const isVisibleLive = (t: ThreadLike) => t.archivedAt == null && t.deletedAt == null && t.visibility !== "hidden";
 // Same activity measure as the conversation list (lib/conversations.ts).
 const activityOf = (t: ThreadLike) => Math.max(t.updatedAt, t.latestAttentionAt ?? 0);
 
@@ -134,9 +111,6 @@ export async function runLifecycleSweep(
   const settledMap = new Map(
     store.allSettledThreads().map((s) => [s.threadId, s.settledAt]),
   );
-  const bindingsMap = new Map(
-    store.allBindings().map((b) => [b.threadId, b.botId]),
-  );
   const pinnedBots = new Set(store.pinnedBotIds());
   const lastUsedMap = new Map(
     store.allLastUsedAt().map((entry) => [entry.botId, entry.lastUsedAt]),
@@ -167,9 +141,17 @@ export async function runLifecycleSweep(
     const roots = visible.filter(
       (t) => !t.parentThreadId || !byId.has(t.parentThreadId),
     );
+    // Owned like everywhere else: the coordinator bound to the root or to a thread up its parent/source
+    // links, else the project's bot. When an owner cannot be read, auto-archive waits for the next sweep.
+    const owners = await unaffiliatedOwners(bb, store, roots, publish).catch((error: unknown) => {
+      bb.log.warn(`lifecycle-sweep: skipped auto-archive: could not read thread owners: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    });
+    const ownerKeyOf = (root: ThreadLike, owner: string | null) => owner ?? `proj:${root.projectId}`;
     const rootsByOwner = new Map<string, ThreadLike[]>();
     for (const root of roots) {
-      const ownerKey = bindingsMap.get(root.id) ?? `proj:${root.projectId}`;
+      if (!owners) break;
+      const ownerKey = ownerKeyOf(root, owners.get(root.id)!);
       const list = rootsByOwner.get(ownerKey) ?? [];
       list.push(root);
       rootsByOwner.set(ownerKey, list);
@@ -231,10 +213,14 @@ export async function runLifecycleSweep(
             }
           }
         }
+        // A new owner for the root or the newest root changes the group the newest-root rule was applied to.
+        const freshOwners = await unaffiliatedOwners(bb, store, [fresh, newest], publish);
+        const grouped = [root, byId.get(newestId)!];
+        const sameOwner = [fresh, newest].every(
+          (t, i) => ownerKeyOf(t, freshOwners.get(t.id)!) === ownerKeyOf(grouped[i], owners!.get(grouped[i].id)!),
+        );
         const special = freshSpecialIds(store);
-        if (special.has(newestId) || [...seen].some((id) => special.has(id))) return false;
-        // Rebinding the root or the newest root changes the owner group the newest-root rule was applied to.
-        return [rootId, newestId].every((id) => (store.threadBinding(id) ?? undefined) === bindingsMap.get(id));
+        return sameOwner && !special.has(newestId) && ![...seen].some((id) => special.has(id));
       } catch (error) {
         bb.log.warn(
           `lifecycle-sweep: kept ${rootId}: could not re-check it before archiving: ${error instanceof Error ? error.message : String(error)}`,

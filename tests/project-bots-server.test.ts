@@ -85,6 +85,12 @@ async function setup() {
   const clearContextMock = vi.fn(async () => ({ ok: true as const }));
   const updateThreadMock = vi.fn(async () => ({ ok: true as const }));
 
+  // Like the host: filters by archived/projectId/threadIds, then pages by offset/limit.
+  const listThreads = async (args?: { archived?: boolean; projectId?: string; threadIds?: readonly string[]; offset?: number; limit?: number }) =>
+    [...threads.values()]
+      .filter((t) => (args?.archived ? t.archivedAt !== null : t.archivedAt === null) && (!args?.projectId || t.projectId === args.projectId) && (!args?.threadIds || args.threadIds.includes(t.id)))
+      .slice(args?.offset ?? 0, (args?.offset ?? 0) + (args?.limit ?? 50));
+
   const host = createFakePluginHost({
     pluginId: "bb-project-bots",
     agentSkillIds: ["project-bots", "inbox"],
@@ -101,7 +107,7 @@ async function setup() {
         list: async () => [{ id: "host_1", name: "Local", status: "connected" }],
       },
       threads: {
-        list: async () => [...threads.values()],
+        list: listThreads,
         get: async ({ threadId }) => {
           const t = threads.get(threadId);
           if (!t) throw new Error(`Missing thread ${threadId}`);
@@ -130,7 +136,7 @@ async function setup() {
     rmSync(rootDir, { recursive: true, force: true });
   });
 
-  return { rootDir, alpha, beta, personal, threads, outlines, queuedByThread, host, sendMock, spawnMock, waitMock, archiveMock, clearContextMock, updateThreadMock };
+  return { rootDir, alpha, beta, personal, threads, listThreads, outlines, queuedByThread, host, sendMock, spawnMock, waitMock, archiveMock, clearContextMock, updateThreadMock };
 }
 
 describe("bb-project-bots server", () => {
@@ -669,6 +675,97 @@ describe("bb-project-bots server", () => {
     expect(inspectRes.totalQueuedFollowUps).toBe(1);
     expect(inspectRes.threads[0]!.queuedFollowUps[0]!.text).toBe("Also add unit tests after feature X");
     expect(inspectRes.threads[0]!.queuedFollowUps[0]!.state).toBe("queued");
+  });
+
+  async function setupCoordinatorThread(ctx: Awaited<ReturnType<typeof setup>>) {
+    const chief = (await ctx.host.harness.behavior.callRpc("bot_create_unaffiliated", {
+      name: "Chief",
+      role: "Coordinator",
+      avatar: { color: "#6d5efc", shape: "blob", expression: "curious", motion: "calm" },
+    })) as BotRecordDto;
+    await ctx.host.harness.behavior.callRpc("stage_compose_start", { botId: chief.id });
+    const chiefThread = await ctx.host.bb.sdk.threads.spawn({
+      projectId: ctx.personal.id,
+      environment: { type: "host", workspace: { type: "personal" } },
+      input: [{ type: "text", text: "Coordinate", mentions: [] }],
+    });
+    await ctx.host.harness.behavior.emitThreadEvent("thread.created", { thread: chiefThread });
+    const inspect = async (target: string) =>
+      (
+        JSON.parse(
+          String(await ctx.host.harness.behavior.callAgentTool("inspect_bot", { target }, { threadId: chiefThread.id, projectId: ctx.personal.id })),
+        ) as { threads: Array<{ threadId: string }> }
+      ).threads.map((t) => t.threadId);
+    const tell = (to: string) =>
+      ctx.host.harness.behavior.callAgentTool("message", { to, text: "Status?" }, { threadId: chiefThread.id, projectId: ctx.personal.id });
+    return { chief, chiefThread, inspect, tell };
+  }
+
+  it("finds a bot's threads past the first page of the thread list", async () => {
+    const ctx = await setup();
+    const { alpha, beta, threads, sendMock, spawnMock } = ctx;
+    const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;
+    for (let i = 0; i < 600; i++) threads.set(`thr_fill_${i}`, makeThreadResponse({ id: `thr_fill_${i}`, projectId: beta.id }));
+    threads.set("thr_alpha_main", makeThreadResponse({ id: "thr_alpha_main", projectId: alpha.id }));
+    const { chief, chiefThread, inspect, tell } = await setupCoordinatorThread(ctx);
+    const spawnsBefore = spawnMock.mock.calls.length;
+
+    await tell(alphaBotId);
+    expect(sendMock).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: "thr_alpha_main" }));
+    expect(spawnMock).toHaveBeenCalledTimes(spawnsBefore);
+    expect(await inspect(chief.id)).toEqual([chiefThread.id]);
+    expect(await inspect(alphaBotId)).toEqual(["thr_alpha_main"]);
+  });
+
+  it("a thread whose parent belongs to a coordinator is the coordinator's in list, inspect and routing", async () => {
+    const ctx = await setup();
+    const { alpha, threads, sendMock } = ctx;
+    const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;
+    threads.set("thr_alpha_main", makeThreadResponse({ id: "thr_alpha_main", projectId: alpha.id, updatedAt: 1 }));
+    const { chief, chiefThread, inspect, tell } = await setupCoordinatorThread(ctx);
+    // A child of the coordinator's thread the plugin never saw created, so no binding was stored for it
+    threads.set("thr_child", makeThreadResponse({ id: "thr_child", projectId: alpha.id, parentThreadId: chiefThread.id, updatedAt: 2 }));
+
+    const signals = ctx.host.harness.inspection.realtimeSignals.length;
+    expect(await inspect(alphaBotId)).toEqual(["thr_alpha_main"]);
+    expect(ctx.host.harness.inspection.realtimeSignals.length).toBeGreaterThan(signals);
+    expect((await inspect(chief.id)).sort()).toEqual([chiefThread.id, "thr_child"].sort());
+    // Stored as a binding and published, so the sidebar and agent configuration agree with the listing
+    const { threadBindings } = (await ctx.host.harness.behavior.callRpc("sidebar_state", null)) as {
+      threadBindings: Array<{ threadId: string; botId: string }>;
+    };
+    expect(threadBindings).toContainEqual({ threadId: "thr_child", botId: chief.id });
+    await tell(alphaBotId);
+    expect(sendMock).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: "thr_alpha_main" }));
+
+    // A deleted parent ends the walk in a single-thread lookup too, as in listings
+    threads.set("thr_deleted", makeThreadResponse({ id: "thr_deleted", projectId: alpha.id, parentThreadId: chiefThread.id, deletedAt: 1 }));
+    threads.set("thr_orphan", makeThreadResponse({ id: "thr_orphan", projectId: alpha.id, parentThreadId: "thr_deleted" }));
+    expect(await ctx.host.harness.behavior.callRpc("conversation_viewed", { threadId: "thr_orphan" })).toMatchObject({ botId: alphaBotId });
+  });
+
+  it("refuses to list or route while a thread's owner cannot be read", async () => {
+    const ctx = await setup();
+    const { alpha, threads, sendMock, spawnMock } = ctx;
+    const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;
+    threads.set("thr_alpha_main", makeThreadResponse({ id: "thr_alpha_main", projectId: alpha.id, updatedAt: 1 }));
+    const { chiefThread } = await setupCoordinatorThread(ctx);
+    // Owned by the coordinator through an archived parent that only a read by id reaches
+    threads.set("thr_mid", makeThreadResponse({ id: "thr_mid", projectId: alpha.id, parentThreadId: chiefThread.id, archivedAt: 1 }));
+    threads.set("thr_child", makeThreadResponse({ id: "thr_child", projectId: alpha.id, parentThreadId: "thr_mid", updatedAt: 2 }));
+    ctx.host.harness.sdk.stub("threads.list", (async (args: { threadIds?: string[] }) => {
+      if (args?.threadIds) throw new Error("thread list unavailable");
+      return ctx.listThreads(args);
+    }) as never);
+
+    // Neither into the coordinator's child (the project bot's newest thread) nor into a new thread
+    const asChief = { threadId: chiefThread.id, projectId: ctx.personal.id };
+    const call = (tool: string, input: Record<string, unknown>) => ctx.host.harness.behavior.callAgentTool(tool, input, asChief);
+    await expect(call("inspect_bot", { target: alphaBotId })).rejects.toThrow("thread list unavailable");
+    await expect(call("list_bots", {})).rejects.toThrow("thread list unavailable");
+    expect(await call("message", { to: alphaBotId, text: "Status?" })).toMatchObject({ isError: true });
+    expect(sendMock).not.toHaveBeenCalled();
+    expect(spawnMock).toHaveBeenCalledTimes(1);
   });
 
   it("supports thread reordering and Special threads with skill injection and name routing", async () => {

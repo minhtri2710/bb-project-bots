@@ -3,7 +3,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { BotRecord, BotStore, ProjectSummary } from "./bot-store";
 import { MEMORY_MAX_CHARS } from "./bot-file";
 import { analyzeMemoryDecay, formatDecaySummary, todayIsoDate } from "./memory-decay";
-import { getPersonalProjectId, listStandardProjects, type ResolvedBotTarget } from "./messaging";
+import { getPersonalProjectId, listBotThreads, listStandardProjects, type ResolvedBotTarget } from "./messaging";
 
 export const DREAM_MARKER = /^\[bb-project-bot-dream:([a-f0-9-]{36})\]/;
 
@@ -113,27 +113,16 @@ async function collectUnprocessed(
   store: BotStore,
   target: ResolvedBotTarget,
   sinceTimestamp: number | null,
+  publish: () => void,
 ): Promise<UnprocessedConversation[]> {
   const dreamState = store.getDreamState(target.bot.id);
-  const threads = await bb.sdk.threads.list({
-    archived: false,
-    limit: 200,
-    ...(target.kind === "project" ? { projectId: target.project.id } : {}),
-  });
-
   const dreamThreadId = store.getDreamThreadId();
-  const matching = threads
+  const matching = (await listBotThreads(bb, store, target, publish))
     .filter((t) => {
-      if (t.archivedAt !== null || t.deletedAt !== null || t.visibility === "hidden") return false;
       if (t.id === dreamThreadId || store.getDreamSession(t.id)) return false;
       if (t.status === "active" || t.status === "starting") return false;
-      if (sinceTimestamp !== null && t.updatedAt <= sinceTimestamp) return false;
-      if (target.kind === "unaffiliated") {
-        return store.threadBinding(t.id) === target.bot.id;
-      }
-      return t.projectId === target.project.id && !store.threadBinding(t.id);
+      return sinceTimestamp === null || t.updatedAt > sinceTimestamp;
     })
-    .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, MAX_THREADS_PER_DREAM * 2);
 
   const unprocessed: UnprocessedConversation[] = [];
@@ -231,7 +220,7 @@ export async function runDreamForBot(
         ? null
         : dreamState.lastDreamAt ?? Date.now() - config.intervalMinutes * 60_000;
       // Compaction only condenses, so it reads no conversations, which matters while Dream Mode is off.
-      const unprocessed = options?.compact ? [] : await collectUnprocessed(bb, store, target, periodStart);
+      const unprocessed = options?.compact ? [] : await collectUnprocessed(bb, store, target, periodStart, publish);
       if (unprocessed.length === 0 && !options?.force && !options?.compact) {
         return {
           botId: bot.id,

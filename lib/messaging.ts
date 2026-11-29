@@ -68,36 +68,152 @@ export async function getPersonalProjectId(bb: BbPluginApi): Promise<string> {
   return personal.id;
 }
 
+type ThreadListArgs = NonNullable<Parameters<BbPluginApi["sdk"]["threads"]["list"]>[0]>;
+export type ThreadRow = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
+type ThreadLinks = { parentThreadId?: string | null; sourceThreadId?: string | null };
+
+const THREAD_PAGE_SIZE = 500;
+// shortcut: past MAX_THREAD_ROWS a listing fails closed; process page by page if a host gets there.
+const MAX_THREAD_ROWS = 100_000;
+
+// Reads every page, so no decision or view rests on a truncated list. Advances by the rows actually
+// returned and stops only on an empty page, so a host-side cap below the page size cannot end it early.
+// Throws on any failed or runaway read. Offset paging is not a snapshot (a row can shift into the next
+// page and repeat, so rows are keyed by id): destructive callers re-check their target before acting.
+export async function listAllThreads(bb: BbPluginApi, args: Omit<ThreadListArgs, "limit" | "offset">): Promise<ThreadRow[]> {
+  const byId = new Map<string, ThreadRow>();
+  for (let offset = 0; ; ) {
+    const rows = await bb.sdk.threads.list({ ...args, limit: THREAD_PAGE_SIZE, offset });
+    if (rows.length === 0) return [...byId.values()];
+    offset += rows.length;
+    if (offset > MAX_THREAD_ROWS) throw new Error(`more than ${MAX_THREAD_ROWS} threads`);
+    for (const row of rows) byId.set(row.id, row);
+  }
+}
+
+// The one ownership walk: a thread belongs to the coordinator bound to it, or to the one bound to the
+// nearest thread up its parent/source links. `lookup` gives a thread's links, null when it is gone.
+async function ownerChain(
+  binding: (threadId: string) => string | null,
+  threadId: string,
+  lookup: (threadId: string) => Promise<ThreadLinks | null>,
+): Promise<{ botId: string | null; chain: string[] }> {
+  const chain: string[] = [];
+  let current: string | null = threadId;
+  while (current && !chain.includes(current)) {
+    const explicit = binding(current);
+    if (explicit) return { botId: explicit, chain };
+    const thread = await lookup(current);
+    if (!thread) break;
+    chain.push(current);
+    const inherited =
+      (thread.parentThreadId ? binding(thread.parentThreadId) : null) ||
+      (thread.sourceThreadId ? binding(thread.sourceThreadId) : null);
+    if (inherited) return { botId: inherited, chain };
+    current = thread.parentThreadId ?? thread.sourceThreadId ?? null;
+  }
+  return { botId: null, chain };
+}
+
 export async function resolveUnaffiliatedOwner(
   bb: BbPluginApi,
   store: BotStore,
   threadId: string,
   persist = true,
 ): Promise<string | null> {
-  const chain: string[] = [];
-  let current: string | null = threadId;
-  let botId: string | null = null;
-  while (current && !chain.includes(current)) {
-    const explicit = store.threadBinding(current);
-    if (explicit) {
-      botId = explicit;
-      break;
-    }
-    const thread: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>> | null = await bb.sdk.threads
-      .get({ threadId: current })
-      .catch(() => null);
-    if (!thread) break;
-    chain.push(current);
-    const parent = thread.parentThreadId ? store.threadBinding(thread.parentThreadId) : null;
-    const source = thread.sourceThreadId ? store.threadBinding(thread.sourceThreadId) : null;
-    botId = parent || source || null;
-    if (botId) break;
-    current = thread.parentThreadId ?? thread.sourceThreadId ?? null;
-  }
+  const { botId, chain } = await ownerChain(store.threadBinding, threadId, (id) =>
+    bb.sdk.threads.get({ threadId: id }).then(liveLinks, () => null),
+  );
   if (botId && persist) {
-    for (const id of chain) store.bindThread(id, botId);
+    store.bindThreads(chain.map((id) => ({ threadId: id, botId })));
   }
   return botId;
+}
+
+const NEEDS_READ = Symbol("needs read");
+
+// A deleted thread ends an ownership walk like a missing one.
+const liveLinks = (row: ThreadLinks & { deletedAt?: number | null }): ThreadLinks | null => (row.deletedAt == null ? row : null);
+
+// Links of the given threads, archived and hidden ones included; null for a thread that is gone (the
+// host leaves unknown ids out). Throws when a read fails.
+async function readLinks(bb: BbPluginApi, threadIds: string[]): Promise<Map<string, ThreadLinks | null>> {
+  const found = new Map<string, ThreadLinks | null>(threadIds.map((id) => [id, null]));
+  for (const archived of [false, true]) {
+    for (const row of await listAllThreads(bb, { threadIds, archived, includeHidden: true })) {
+      found.set(row.id, liveLinks(row));
+    }
+  }
+  return found;
+}
+
+// The coordinator owning each listed thread, or null when it belongs to its project's bot, by the same
+// walk as resolveUnaffiliatedOwner; inherited owners are stored as bindings the same way and published,
+// so every reader of bindings (the sidebar, agent configuration) agrees. Ancestors outside the list are
+// read in batches before the final pass, whose bindings are read after the network. Throws when a read
+// fails, so no caller gives a thread to a bot it may not belong to.
+export async function unaffiliatedOwners(
+  bb: BbPluginApi,
+  store: BotStore,
+  threads: readonly (ThreadLinks & { id: string })[],
+  publish: () => void,
+): Promise<Map<string, string | null>> {
+  const known = new Map<string, ThreadLinks | null>(threads.map((t) => [t.id, t]));
+  for (;;) {
+    const bindings = new Map(store.allBindings().map((b) => [b.threadId, b.botId]));
+    const binding = (id: string) => bindings.get(id) ?? null;
+    const missing = new Set<string>();
+    const lookup = async (id: string) => {
+      const links = known.get(id);
+      if (links === undefined) {
+        missing.add(id);
+        throw NEEDS_READ;
+      }
+      return links;
+    };
+    const resolved: Array<{ threadId: string; botId: string | null; chain: string[] }> = [];
+    for (const thread of threads) {
+      try {
+        resolved.push({ threadId: thread.id, ...(await ownerChain(binding, thread.id, lookup)) });
+      } catch (error) {
+        if (error !== NEEDS_READ) throw error;
+      }
+    }
+    if (missing.size === 0) {
+      const inherited = resolved.flatMap(({ botId, chain }) => (botId ? chain.map((threadId) => ({ threadId, botId })) : []));
+      if (store.bindThreads(inherited)) publish();
+      return new Map(resolved.map(({ threadId, botId }) => [threadId, botId]));
+    }
+    const ids = [...missing];
+    for (let i = 0; i < ids.length; i += 200) {
+      for (const [id, links] of await readLinks(bb, ids.slice(i, i + 200))) known.set(id, links);
+    }
+  }
+}
+
+export const isVisibleLive = (t: { archivedAt?: number | null; deletedAt?: number | null; visibility?: string }) =>
+  t.archivedAt == null && t.deletedAt == null && t.visibility !== "hidden";
+
+// The bot a thread belongs to: its coordinator owner (see unaffiliatedOwners), else its project's bot.
+export function threadBotId(thread: ThreadRow, owner: string | null, projectBotIds: ReadonlyMap<string, string>): string | undefined {
+  return owner ?? projectBotIds.get(thread.projectId);
+}
+
+// The bot's visible, live threads, newest first.
+export async function listBotThreads(
+  bb: BbPluginApi,
+  store: BotStore,
+  target: ResolvedBotTarget,
+  publish: () => void,
+): Promise<ThreadRow[]> {
+  const threads = (
+    await listAllThreads(bb, { archived: false, ...(target.kind === "project" ? { projectId: target.project.id } : {}) })
+  ).filter(isVisibleLive);
+  const owners = await unaffiliatedOwners(bb, store, threads, publish);
+  const projectBotIds = new Map(target.kind === "project" ? [[target.project.id, target.bot.id]] : []);
+  return threads
+    .filter((t) => threadBotId(t, owners.get(t.id)!, projectBotIds) === target.bot.id)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export async function resolveThreadBot(
@@ -134,10 +250,18 @@ function extractQueuedMessageText(
   return parts.join("\n").trim();
 }
 
-export async function listAllBots(bb: BbPluginApi, store: BotStore): Promise<ListedBot[]> {
+// Where a message to the bot goes: the thread it was last routed to while that is still one of its
+// threads, else its newest. Special threads serve a named role; routing by bot never lands in one.
+function routingThread(store: BotStore, botId: string, newestFirst: ThreadRow[], specialThreadIds: ReadonlySet<string>): string | null {
+  const routable = newestFirst.filter((t) => !specialThreadIds.has(t.id));
+  const remembered = store.routingThreadId(botId);
+  return (remembered && routable.some((t) => t.id === remembered) ? remembered : null) ?? routable[0]?.id ?? null;
+}
+
+export async function listAllBots(bb: BbPluginApi, store: BotStore, publish: () => void): Promise<ListedBot[]> {
   const [projects, threads, allQueued] = await Promise.all([
     listStandardProjects(bb),
-    bb.sdk.threads.list({ archived: false, limit: 500 }),
+    listAllThreads(bb, { archived: false }),
     bb.sdk.threads.queue.list().catch(() => []),
   ]);
 
@@ -147,36 +271,24 @@ export async function listAllBots(bb: BbPluginApi, store: BotStore): Promise<Lis
   }
 
   const specialThreadIds = new Set(store.allSpecialThreads().map((s) => s.threadId));
-  const visibleThreads = threads.filter((t) => t.archivedAt === null && t.deletedAt === null && t.visibility !== "hidden");
+  const visibleThreads = threads.filter(isVisibleLive);
   const unaffiliated = store.listUnaffiliatedBots();
   const projectBots = projects.map((project) => ({ project, bot: store.readProjectBot(project) }));
+  const owners = await unaffiliatedOwners(bb, store, visibleThreads, publish);
+  const projectBotIds = new Map(projectBots.map((entry) => [entry.project.id, entry.bot.id]));
 
   const threadsByBot = new Map<string, typeof visibleThreads>();
   for (const thread of visibleThreads) {
-    const bound = store.threadBinding(thread.id);
-    if (bound) {
-      const list = threadsByBot.get(bound) ?? [];
-      list.push(thread);
-      threadsByBot.set(bound, list);
-      continue;
-    }
-    const projEntry = projectBots.find((entry) => entry.project.id === thread.projectId);
-    if (projEntry) {
-      const list = threadsByBot.get(projEntry.bot.id) ?? [];
-      list.push(thread);
-      threadsByBot.set(projEntry.bot.id, list);
-    }
+    const botId = threadBotId(thread, owners.get(thread.id)!, projectBotIds);
+    if (!botId) continue;
+    const list = threadsByBot.get(botId) ?? [];
+    list.push(thread);
+    threadsByBot.set(botId, list);
   }
 
   const summarize = (bot: BotRecord): ListedBot => {
     const botThreads = (threadsByBot.get(bot.id) ?? []).sort((a, b) => b.updatedAt - a.updatedAt);
-    // Special threads serve a named role; routing by bot never lands in one.
-    const routable = botThreads.filter((t) => !specialThreadIds.has(t.id));
-    const remembered = store.routingThreadId(bot.id);
-    const defaultThreadId =
-      (remembered && routable.some((t) => t.id === remembered) ? remembered : null) ??
-      routable[0]?.id ??
-      null;
+    const defaultThreadId = routingThread(store, bot.id, botThreads, specialThreadIds);
     const status: ListedBot["status"] = botThreads.some((t) => t.status === "active" || t.status === "starting")
       ? "working"
       : "idle";
@@ -202,23 +314,11 @@ export async function inspectBot(
   bb: BbPluginApi,
   store: BotStore,
   selector: string,
+  publish: () => void,
   threadLimit = 5,
 ): Promise<InspectedBot> {
   const target = await findBotTarget(bb, store, selector);
-  const threads = await bb.sdk.threads.list({
-    archived: false,
-    limit: 200,
-    ...(target.kind === "project" ? { projectId: target.project.id } : {}),
-  });
-
-  const matching = threads
-    .filter((t) => {
-      if (t.archivedAt !== null || t.deletedAt !== null || t.visibility === "hidden") return false;
-      if (target.kind === "unaffiliated") return store.threadBinding(t.id) === target.bot.id;
-      return t.projectId === target.project.id && !store.threadBinding(t.id);
-    })
-    .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, Math.max(1, Math.min(20, threadLimit)));
+  const matching = (await listBotThreads(bb, store, target, publish)).slice(0, Math.max(1, Math.min(20, threadLimit)));
 
   const inspectedThreads: InspectedBotThread[] = await Promise.all(
     matching.map(async (thread) => {
@@ -412,16 +512,16 @@ export async function sendBotMessage(
 
   // 2. Find an existing thread unless newThread was requested
   if (!params.newThread) {
-    const allBots = await listAllBots(bb, store);
-    const listed = allBots.find((b) => b.id === targetBot.id);
-    if (listed?.defaultThreadId) {
+    const specialThreadIds = new Set(store.allSpecialThreads().map((s) => s.threadId));
+    const threadId = routingThread(store, targetBot.id, await listBotThreads(bb, store, resolvedTarget, publish), specialThreadIds);
+    if (threadId) {
       await bb.sdk.threads.send({
-        threadId: listed.defaultThreadId,
+        threadId,
         input,
         mode: "queue-if-active",
         senderThreadId: params.senderThreadId,
       });
-      return delivered(listed.defaultThreadId, false);
+      return delivered(threadId, false);
     }
   }
 

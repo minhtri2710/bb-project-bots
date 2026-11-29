@@ -29,7 +29,7 @@ function makeFakeBb(options: {
   activeThreads?: Array<Record<string, unknown>>;
   archivedThreads?: Array<Record<string, unknown>>;
   projects?: Array<Record<string, unknown>>;
-  failList?: (args: { archived?: boolean; projectId?: string; offset?: number }) => boolean;
+  failList?: (args: { archived?: boolean; projectId?: string; offset?: number; threadIds?: string[]; limit?: number }) => boolean;
 }) {
   const hostRow = (t: Record<string, unknown>) => ({ pinnedAt: null, lastReadAt: null, latestAttentionAt: 0, ...t });
   options = {
@@ -582,6 +582,46 @@ describe("runLifecycleSweep", () => {
       expect(archive).not.toHaveBeenCalled();
     });
 
+    it("groups a root under the coordinator up its parent links, and keeps a root whose owner cannot be read", async () => {
+      const child = idle("thr_child", "proj_1", { updatedAt: now - 30 * DAY_MS, parentThreadId: "thr_parent" });
+      const parent = idle("thr_parent", "proj_1", { updatedAt: now - 30 * DAY_MS, archivedAt: now - DAY_MS, parentThreadId: "thr_grand" });
+      // failRead: which owner read of the parent fails (0: grouping, 1: the re-check before archiving); the
+      // re-check's single-row visibility read of the parent (limit 1) still succeeds
+      const cases: Array<[string, string[], { bindParent: boolean; failRead?: number; parentGone?: boolean; parentDeleted?: boolean }]> = [
+        // The child is its coordinator's only regular thread, so it is that owner's newest root
+        // The walk passes through the archived parent, so its links must be read from the archived list
+        ["coordinator owns the archived parent's parent", [], { bindParent: true }],
+        ["parent cannot be read when grouping", [], { bindParent: false, failRead: 0 }],
+        ["parent cannot be read when re-checking", [], { bindParent: false, failRead: 1 }],
+        // Control: a readable parent with no coordinator leaves the child the project bot's, behind its newest
+        ["no coordinator up the links", ["thr_child"], { bindParent: false }],
+        // A deleted parent ends the walk like a root: the child is the project bot's
+        ["parent was deleted", ["thr_child"], { bindParent: false, parentGone: true }],
+        // Also when the host still returns the deleted row: the coordinator above it no longer owns the child
+        ["parent row is marked deleted", ["thr_child"], { bindParent: true, parentDeleted: true }],
+      ];
+      for (const [name, archived, { bindParent, failRead, parentGone, parentDeleted }] of cases) {
+        let parentReads = 0;
+        const store = createBotStore(mkdtempSync(join(tmpdir(), "pb-life-")));
+        if (bindParent) {
+          const coordinator = store.createUnaffiliatedBot({
+            name: "Chief",
+            role: "Coordinator",
+            avatar: { color: "#6d5efc", shape: "blob", expression: "curious", motion: "calm" },
+          });
+          store.bindThread("thr_grand", coordinator.id);
+        }
+        const { bb } = makeFakeBb({
+          activeThreads: [child, idle("thr_newest", "proj_1")],
+          archivedThreads: parentGone ? [] : [parentDeleted ? { ...parent, deletedAt: now - DAY_MS } : parent],
+          failList: (args) =>
+            !!args.threadIds?.includes("thr_parent") && args.archived === false && args.limit !== 1 && parentReads++ === failRead,
+        });
+        const summary = await runLifecycleSweep(bb, store, { ...BASE_SETTINGS, autoArchiveSettled: true }, () => {}, now);
+        expect(summary.archivedThreads, name).toEqual(archived);
+      }
+    });
+
     it("keeps a root that became Special after the sweep started", async () => {
       const store = createBotStore(mkdtempSync(join(tmpdir(), "pb-life-")));
       const { bb, archive } = makeFakeBb({
@@ -598,7 +638,7 @@ describe("runLifecycleSweep", () => {
       expect(archive).not.toHaveBeenCalled();
     });
 
-    it("archives a manually settled root, but not one reparented, rebound or unsettled mid-sweep", async () => {
+    it("archives a manually settled root, but not one reparented, rebound, moved or unsettled mid-sweep", async () => {
       const root = idle("thr_root", "proj_1", { updatedAt: now - 30 * DAY_MS });
       type Store = ReturnType<typeof createBotStore>;
       const settle = (store: Store) => {
@@ -622,6 +662,10 @@ describe("runLifecycleSweep", () => {
             store.bindThread("thr_root", "bot_other");
             return t;
           });
+        }],
+        [[], (store, bb) => {
+          settle(store);
+          onReread(bb, (t) => (t.id === "thr_root" ? { ...t, projectId: "proj_2" } : t));
         }],
         [[], (store, bb) => {
           settle(store);

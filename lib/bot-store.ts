@@ -555,9 +555,15 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
   }
 
   function bindThread(threadId: string, unaffiliatedBotId: string): boolean {
+    return bindThreads([{ threadId, botId: unaffiliatedBotId }]);
+  }
+
+  // One write for many bindings; true when any changed.
+  function bindThreads(bindings: ReadonlyArray<{ threadId: string; botId: string }>): boolean {
     const state = loadState();
-    if (state.threadBindings[threadId] === unaffiliatedBotId) return false;
-    state.threadBindings[threadId] = unaffiliatedBotId;
+    const changed = bindings.filter(({ threadId, botId }) => state.threadBindings[threadId] !== botId);
+    if (changed.length === 0) return false;
+    for (const { threadId, botId } of changed) state.threadBindings[threadId] = botId;
     saveState(state);
     return true;
   }
@@ -926,6 +932,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     forgetState,
     updateBotMemory,
     bindThread,
+    bindThreads,
     threadBinding,
     noteAssignment,
     endAssignments,
