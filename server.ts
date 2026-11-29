@@ -183,6 +183,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         instructions: buildBotInstructions(bot, {
           currentThreadId,
           specialThreads: store.listSpecialThreadsForBot(bot.id),
+          assignedBy: currentThreadId ? store.assignedBy(currentThreadId) : null,
         }),
       };
     }
@@ -519,6 +520,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       if (store.removeSpecialThread(thread.id)) {
         publish();
       }
+      store.endAssignments(thread.id);
     });
 
     // Automatic Dream Mode background schedule (checks every 15 minutes for bots due to dream)

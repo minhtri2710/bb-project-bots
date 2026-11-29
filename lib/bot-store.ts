@@ -88,6 +88,8 @@ type RuntimeState = {
   dreamConfig: DreamConfig;
   dreamThreadId: string | null;
   dreamState: Record<string, BotDreamState>;
+  // Per thread: the coordinator thread whose bot message last assigned it work; turns there report back to it.
+  assignedBy: Record<string, string>;
 };
 
 export const DEFAULT_DREAM_CONFIG: DreamConfig = {
@@ -182,6 +184,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
         dreamConfig: { ...DEFAULT_DREAM_CONFIG },
         dreamThreadId: null,
         dreamState: {},
+        assignedBy: {},
       };
     }
     try {
@@ -228,6 +231,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
         },
         dreamThreadId: typeof parsed.dreamThreadId === "string" && parsed.dreamThreadId ? parsed.dreamThreadId : null,
         dreamState: parsed.dreamState && typeof parsed.dreamState === "object" ? parsed.dreamState : {},
+        assignedBy: parsed.assignedBy && typeof parsed.assignedBy === "object" ? parsed.assignedBy : {},
       };
     } catch {
       return {
@@ -243,6 +247,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
         dreamConfig: { ...DEFAULT_DREAM_CONFIG },
         dreamThreadId: null,
         dreamState: {},
+        assignedBy: {},
       };
     }
   }
@@ -479,6 +484,13 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     if (bots.size === 0 && threads.size === 0) return false;
     const state = loadState();
     const before = JSON.stringify(state);
+    // Runs before the bindings loop, which drops the binding that names a deleted coordinator bot.
+    for (const [threadId, coordinator] of Object.entries(state.assignedBy)) {
+      const coordinatorBot = state.threadBindings[coordinator];
+      if (threads.has(threadId) || threads.has(coordinator) || (coordinatorBot && bots.has(coordinatorBot))) {
+        delete state.assignedBy[threadId];
+      }
+    }
     for (const [threadId, botId] of Object.entries(state.threadBindings)) {
       if (bots.has(botId) || threads.has(threadId)) delete state.threadBindings[threadId];
     }
@@ -537,6 +549,33 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     state.threadBindings[threadId] = unaffiliatedBotId;
     saveState(state);
     return true;
+  }
+
+  function noteAssignment(threadId: string, coordinatorThreadId: string): void {
+    const state = loadState();
+    if (state.assignedBy[threadId] === coordinatorThreadId) return;
+    state.assignedBy[threadId] = coordinatorThreadId;
+    saveState(state);
+  }
+
+  // An archived thread ends the assignments it holds and the ones it handed out.
+  function endAssignments(threadId: string): boolean {
+    const state = loadState();
+    const before = Object.keys(state.assignedBy).length;
+    for (const [assigned, coordinator] of Object.entries(state.assignedBy)) {
+      if (assigned === threadId || coordinator === threadId) delete state.assignedBy[assigned];
+    }
+    if (Object.keys(state.assignedBy).length === before) return false;
+    saveState(state);
+    return true;
+  }
+
+  function assignedBy(threadId: string): { threadId: string; name: string } | null {
+    const state = loadState();
+    const coordinatorThreadId = state.assignedBy[threadId];
+    const botId = coordinatorThreadId ? state.threadBindings[coordinatorThreadId] : undefined;
+    const bot = botId ? readUnaffiliatedBot(botId) : null;
+    return bot ? { threadId: coordinatorThreadId!, name: bot.name } : null;
   }
 
   function threadBinding(threadId: string): string | null {
@@ -868,6 +907,9 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     updateBotMemory,
     bindThread,
     threadBinding,
+    noteAssignment,
+    endAssignments,
+    assignedBy,
     allBindings,
     rememberViewed,
     routingThreadId,

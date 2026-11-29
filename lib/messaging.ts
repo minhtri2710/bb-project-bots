@@ -302,6 +302,27 @@ export async function findBotTarget(
   throw new Error(`Bot "${selector}" not found. Use list_bots to see available project bots and unaffiliated bots.`);
 }
 
+export type Coordinator = { threadId: string; name: string };
+
+export function reportBackNote(coordinator: Coordinator): string {
+  return `This thread works on a task from ${printable(coordinator.name)} (${coordinator.threadId}). When a turn ends with a real state change (push, tag, merge, deploy, production write, new Inbox card, blocker, or error), including turns started by the user's Inbox answer or direct message, report it with \`message({ to: "${coordinator.threadId}", text })\`: SHA or version, result, open Inbox card, next step. No acknowledgement-only messages.`;
+}
+
+export function reportBackInput(coordinator: Coordinator) {
+  return { type: "text" as const, text: reportBackNote(coordinator), mentions: [], visibility: "agent-only" as const };
+}
+
+// A coordinator's message to a project bot thread assigns it work; later turns there report back to the coordinator.
+export function assignmentFrom(
+  senderThreadId: string | undefined,
+  senderBot: { kind?: string; name: string } | null | undefined,
+  targetKind: string | undefined,
+): Coordinator | null {
+  return senderThreadId && senderBot?.kind === "unaffiliated" && targetKind === "project"
+    ? { threadId: senderThreadId, name: senderBot.name }
+    : null;
+}
+
 export function frameBotMessage(
   sender: { threadId: string; bot: BotRecord | null } | null,
   message: string,
@@ -362,6 +383,13 @@ export async function sendBotMessage(
   // Materialize project bot if needed before messaging it
   const targetBot =
     resolvedTarget.kind === "project" ? store.ensureProjectBot(resolvedTarget.project).bot : resolvedTarget.bot;
+  const coordinator = assignmentFrom(params.senderThreadId, senderBot, targetBot.kind);
+  const input = [{ type: "text" as const, text: framed, mentions: [] }, ...(coordinator ? [reportBackInput(coordinator)] : [])];
+  const delivered = (threadId: string, spawned: boolean) => {
+    if (coordinator) store.noteAssignment(threadId, coordinator.threadId);
+    publish();
+    return { botId: targetBot.id, botName: targetBot.name, threadId, spawned };
+  };
 
   // 1. Explicit target thread
   if (params.threadId) {
@@ -375,12 +403,11 @@ export async function sendBotMessage(
     }
     await bb.sdk.threads.send({
       threadId: params.threadId,
-      input: [{ type: "text", text: framed, mentions: [] }],
+      input,
       mode: "queue-if-active",
       senderThreadId: params.senderThreadId,
     });
-    publish();
-    return { botId: targetBot.id, botName: targetBot.name, threadId: params.threadId, spawned: false };
+    return delivered(params.threadId, false);
   }
 
   // 2. Find an existing thread unless newThread was requested
@@ -390,12 +417,11 @@ export async function sendBotMessage(
     if (listed?.defaultThreadId) {
       await bb.sdk.threads.send({
         threadId: listed.defaultThreadId,
-        input: [{ type: "text", text: framed, mentions: [] }],
+        input,
         mode: "queue-if-active",
         senderThreadId: params.senderThreadId,
       });
-      publish();
-      return { botId: targetBot.id, botName: targetBot.name, threadId: listed.defaultThreadId, spawned: false };
+      return delivered(listed.defaultThreadId, false);
     }
   }
 
@@ -404,11 +430,10 @@ export async function sendBotMessage(
     const spawned = await bb.sdk.threads.spawn({
       projectId: resolvedTarget.project.id,
       environment: { type: "project-default" },
-      input: [{ type: "text", text: framed, mentions: [] }],
+      input,
     });
     store.rememberViewed(targetBot.id, spawned.id);
-    publish();
-    return { botId: targetBot.id, botName: targetBot.name, threadId: spawned.id, spawned: true };
+    return delivered(spawned.id, true);
   }
 
   const personalProjectId = await getPersonalProjectId(bb);
@@ -430,6 +455,5 @@ export async function sendBotMessage(
   store.bindThread(spawned.id, targetBot.id);
   store.consumeStart(token);
   store.rememberViewed(targetBot.id, spawned.id);
-  publish();
-  return { botId: targetBot.id, botName: targetBot.name, threadId: spawned.id, spawned: true };
+  return delivered(spawned.id, true);
 }

@@ -1,5 +1,6 @@
 import type { BotRecord, SpecialThreadRecord } from "./bot-store";
 import { analyzeMemoryDecay, formatDecaySummary } from "./memory-decay";
+import { reportBackNote } from "./messaging";
 
 export const MEMORY_TRUST_POLICY = [
   "## Memory Trust Hierarchy & Stale-Memory Discipline",
@@ -79,11 +80,15 @@ function buildSpecialThreadsSection(
   return parts.length > 0 ? parts.join("\n") : null;
 }
 
+const CLOCK_WAIT_GUIDANCE =
+  "Nothing wakes this thread at a clock time. If work must wait for a time or an outside event, end the turn with an Inbox card (`message({ text, query })`) asking the user to resume, instead of promising to check back later.";
+
 export function buildBotInstructions(
   bot: BotRecord,
   options?: {
     currentThreadId?: string;
     specialThreads?: readonly SpecialThreadRecord[];
+    assignedBy?: { threadId: string; name: string } | null;
   },
 ): string {
   const decay = analyzeMemoryDecay(bot.memory);
@@ -96,6 +101,7 @@ export function buildBotInstructions(
     options?.currentThreadId,
     options?.specialThreads,
   );
+  const reportBack = options?.assignedBy ? reportBackNote(options.assignedBy) : null;
 
   if (bot.kind === "project") {
     return [
@@ -116,6 +122,8 @@ export function buildBotInstructions(
       "",
       "## Coordination",
       "You can also use `list_bots` and `message({ to, text })` to coordinate with or reply to unaffiliated coordinator bots and other project bots.",
+      CLOCK_WAIT_GUIDANCE,
+      reportBack,
     ]
       .filter((line): line is string => line !== null)
       .join("\n");
@@ -137,6 +145,9 @@ export function buildBotInstructions(
     bot.memory.trim() || "(empty)",
     "",
     MEMORY_TRUST_POLICY,
+    "",
+    "## Coordination",
+    CLOCK_WAIT_GUIDANCE,
   ]
     .filter((line): line is string => line !== null)
     .join("\n");

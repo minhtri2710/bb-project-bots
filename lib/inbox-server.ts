@@ -17,7 +17,7 @@ import {
   gist,
   replyText,
 } from "./inbox-questions";
-import { findBotTarget, resolveThreadBot, sendBotMessage } from "./messaging";
+import { assignmentFrom, findBotTarget, reportBackInput, resolveThreadBot, sendBotMessage } from "./messaging";
 
 const NOT_OPEN = "These questions are no longer open";
 const THREAD_ID_RE = /^thr_[a-zA-Z0-9_-]+$/;
@@ -451,12 +451,13 @@ export function createInboxService(
       threadId: updated.threadId,
     });
 
+    const coordinator = store.assignedBy(updated.threadId);
     const deliveryText = `Answer to message #${updated.id}:\n\n${formatted}`;
     try {
       await bb.sdk.threads.send({
         threadId: updated.threadId,
         mode: "auto",
-        input: [{ type: "text", text: deliveryText, mentions: [] }],
+        input: [{ type: "text", text: deliveryText, mentions: [] }, ...(coordinator ? [reportBackInput(coordinator)] : [])],
       });
     } catch (error) {
       bb.log.warn(
@@ -669,18 +670,21 @@ export function createInboxService(
         );
       }
       const framed = formatDirectThreadMessage(ctx.threadId, senderBot, text);
+      const coordinator =
+        senderBot?.kind === "unaffiliated" ? assignmentFrom(ctx.threadId, senderBot, (await resolveBotSummary(to))?.kind) : null;
       try {
         await bb.sdk.threads.send({
           threadId: to,
           mode: "queue-if-active",
           senderThreadId: ctx.threadId,
-          input: [{ type: "text", text: framed, mentions: [] }],
+          input: [{ type: "text", text: framed, mentions: [] }, ...(coordinator ? [reportBackInput(coordinator)] : [])],
         });
       } catch (error) {
         return errorResult(
           `Failed to send to thread ${to}: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
+      if (coordinator) store.noteAssignment(to, coordinator.threadId);
       return JSON.stringify({
         to,
         threadId: to,

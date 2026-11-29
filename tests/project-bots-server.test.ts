@@ -703,6 +703,88 @@ describe("bb-project-bots server", () => {
     expect(state.specialThreads).toEqual([]);
   });
 
+  it("a coordinator's bot message makes the thread report back to it on later turns", async () => {
+    const { rootDir, alpha, beta, personal, threads, host, sendMock } = await setup();
+    const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;
+    threads.set("thr_main", makeThreadResponse({ id: "thr_main", projectId: alpha.id }));
+    threads.set("thr_side", makeThreadResponse({ id: "thr_side", projectId: alpha.id }));
+    threads.set("thr_peer", makeThreadResponse({ id: "thr_peer", projectId: alpha.id }));
+    threads.set("thr_beta", makeThreadResponse({ id: "thr_beta", projectId: beta.id }));
+    host.harness.sdk.stub("threads.timeline", async () => ({ items: [] }) as never);
+    await host.harness.behavior.callRpc("conversation_viewed", { threadId: "thr_main" });
+    const chief = (await host.harness.behavior.callRpc("bot_create_unaffiliated", {
+      name: "Chief",
+      role: "Coordinator",
+      avatar: { color: "#6d5efc", shape: "blob", expression: "curious", motion: "calm" },
+    })) as BotRecordDto;
+    await host.harness.behavior.callRpc("stage_compose_start", { botId: chief.id });
+    const chiefThread = await host.bb.sdk.threads.spawn({
+      projectId: personal.id,
+      environment: { type: "host", workspace: { type: "personal" } },
+      input: [{ type: "text", text: "Coordinate", mentions: [] }],
+    });
+    await host.harness.behavior.emitThreadEvent("thread.created", { thread: chiefThread });
+    const reportLine = `message({ to: "${chiefThread.id}", text })`;
+    const instructionsFor = async (threadId: string, project: { id: string; kind: "standard" | "personal"; name: string } = { id: alpha.id, kind: "standard", name: alpha.name }) =>
+      (await host.harness.behavior.resolveAgentConfiguration(
+        makePluginAgentConfigurationContext({ thread: { id: threadId }, project }),
+      )).instructions ?? "";
+    type SendArgs = { threadId: string; input: Array<{ text: string; visibility?: string }> };
+    const lastSend = () => (sendMock.mock.calls.at(-1) as unknown as [SendArgs])[0];
+
+    expect(await instructionsFor("thr_main")).not.toContain(reportLine);
+    await host.harness.behavior.callAgentTool("message", { to: alphaBotId, text: "Ship v2." }, { threadId: chiefThread.id, projectId: personal.id });
+    // The running session learns the rule from the assignment itself
+    expect(lastSend().threadId).toBe("thr_main");
+    expect(lastSend().input[1]).toMatchObject({ visibility: "agent-only" });
+    expect(lastSend().input[1]!.text).toContain(reportLine);
+    await host.harness.behavior.callAgentTool("message", { to: "thr_side", text: "Check CI." }, { threadId: chiefThread.id, projectId: personal.id });
+    // A project bot's message is peer coordination, not an assignment
+    await host.harness.behavior.callAgentTool("message", { to: "thr_peer", text: "FYI." }, { threadId: "thr_beta", projectId: beta.id });
+    // Coordinators messaging each other do not assign work
+    const scout = (await host.harness.behavior.callRpc("bot_create_unaffiliated", {
+      name: "Scout",
+      role: "Researcher",
+      avatar: { color: "#6d5efc", shape: "blob", expression: "curious", motion: "calm" },
+    })) as BotRecordDto;
+    const toScout = JSON.parse(
+      String(await host.harness.behavior.callAgentTool("message", { to: scout.id, text: "Research." }, { threadId: chiefThread.id, projectId: personal.id })),
+    ) as { threadId: string };
+    expect(await instructionsFor(toScout.threadId, { id: personal.id, kind: "personal", name: personal.name })).not.toContain(reportLine);
+    expect(await instructionsFor("thr_main")).toContain(reportLine);
+    expect(await instructionsFor("thr_side")).toContain(reportLine);
+    expect(await instructionsFor("thr_peer")).not.toContain(reportLine);
+
+    // The Inbox answer carries the line agent-only, since a live session keeps its old instructions
+    const asked = JSON.parse(
+      String(
+        await host.harness.behavior.callAgentTool(
+          "message",
+          { text: "**Push?**", query: [{ text: "Push now?", kind: "confirm" }] },
+          { threadId: "thr_main", projectId: alpha.id },
+        ),
+      ),
+    ) as { id: number };
+    await host.harness.behavior.callRpc("answer_message", { messageId: asked.id, text: "Yes" });
+    expect(lastSend().threadId).toBe("thr_main");
+    expect(lastSend().input[0]!.text).not.toContain(reportLine);
+    expect(lastSend().input[1]).toMatchObject({ visibility: "agent-only" });
+    expect(lastSend().input[1]!.text).toContain(reportLine);
+
+    // Archiving the coordinator's thread ends its assignments
+    const { errors } = await host.harness.behavior.emitThreadEvent("thread.archived", { thread: chiefThread });
+    expect(errors).toEqual([]);
+    expect(await instructionsFor("thr_main")).not.toContain(reportLine);
+    expect(await instructionsFor("thr_side")).not.toContain(reportLine);
+
+    // Deleting the coordinator bot drops its assignments from the state file
+    await host.harness.behavior.callAgentTool("message", { to: alphaBotId, text: "Ship v3." }, { threadId: chiefThread.id, projectId: personal.id });
+    const assignments = () => (JSON.parse(readFileSync(join(rootDir, ".state.json"), "utf8")) as { assignedBy: object }).assignedBy;
+    expect(assignments()).toEqual({ thr_main: chiefThread.id });
+    await host.harness.behavior.callRpc("bot_delete_unaffiliated", { botId: chief.id });
+    expect(assignments()).toEqual({});
+  });
+
   it("dismiss_message lets an agent dismiss only Inbox questions its own thread asked", async () => {
     const { alpha, threads, host } = await setup();
     threads.set("thr_asker", makeThreadResponse({ id: "thr_asker", projectId: alpha.id }));
