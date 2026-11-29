@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -11,8 +11,9 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import type { BotAvatar } from "./appearance";
-import { specialThreadSchema, type SpecialThreadDto, type SpecialThreadIconId } from "../contract";
+import { dreamConfigSchema, id as stateId, specialThreadSchema, type DreamConfigDto, type SpecialThreadDto, type SpecialThreadIconId } from "../contract";
 import {
   applyMemoryOperation,
   DEFAULT_MEMORY_TEMPLATE,
@@ -58,41 +59,9 @@ export type BotRecord = {
   updatedAt: number;
 };
 
-export type DreamConfig = {
-  enabled: boolean;
-  providerId: string;
-  model: string;
-  intervalMinutes: number;
-};
-
-export type BotDreamState = {
-  lastDreamAt: number | null;
-  lastDreamSummary: string | null;
-  lastDreamError: string | null;
-  processedThreadSeq: Record<string, number>;
-};
-
 export type SpecialThreadRecord = SpecialThreadDto;
 
-type RuntimeState = {
-  threadBindings: Record<string, string>;
-  lastViewed: Record<string, string>;
-  // Per bot: the last regular (non-Special) thread opened in the sidebar or started by this plugin; message({ to: botId }) routes here.
-  routingThreads: Record<string, string>;
-  lastUsedAt: Record<string, number>;
-  pinnedBotIds: string[];
-  settledBotIds: string[];
-  settledThreads: Record<string, number>;
-  threadOrder: Record<string, string[]>;
-  specialThreads: Record<string, SpecialThreadRecord>;
-  dreamConfig: DreamConfig;
-  dreamThreadId: string | null;
-  dreamState: Record<string, BotDreamState>;
-  // Per thread: the coordinator thread whose bot message last assigned it work; turns there report back to it.
-  assignedBy: Record<string, string>;
-};
-
-export const DEFAULT_DREAM_CONFIG: DreamConfig = {
+export const DEFAULT_DREAM_CONFIG: DreamConfigDto = {
   enabled: false,
   providerId: "",
   model: "",
@@ -124,7 +93,7 @@ type PendingStart = {
   createdAt: number;
 };
 
-function atomicWrite(filePath: string, content: string): void {
+function atomicWrite(filePath: string, content: string | Buffer): void {
   const tmp = `${filePath}.${randomUUID()}.tmp`;
   writeFileSync(tmp, content, "utf8");
   try {
@@ -139,13 +108,40 @@ function atomicWrite(filePath: string, content: string): void {
   }
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
-// ID-to-ID maps keep only non-empty string values, so no reader or host read sees a malformed ID.
-const idMap = (value: unknown): Record<string, string> =>
-  isRecord(value) ? Object.fromEntries(Object.entries(value).filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0)) : {};
-const timeMap = (value: unknown): Record<string, number> =>
-  isRecord(value) ? Object.fromEntries(Object.entries(value).filter((e): e is [string, number] => typeof e[1] === "number")) : {};
+const botDreamStateSchema = z.strictObject({
+  lastDreamAt: z.number().nullable(),
+  lastDreamSummary: z.string().nullable(),
+  lastDreamError: z.string().nullable(),
+  processedThreadSeq: z.record(stateId, z.number()),
+});
+export type BotDreamState = z.infer<typeof botDreamStateSchema>;
+// The one shape of the state file. A field may be missing (it starts empty), but one that is present
+// must match, and an unknown one is refused: a state file is read whole or not at all, never partly and then saved.
+const runtimeStateSchema = z.strictObject({
+  threadBindings: z.record(stateId, stateId).default({}),
+  lastViewed: z.record(stateId, stateId).default({}),
+  // Per bot: the last regular (non-Special) thread opened in the sidebar or started by this plugin; message({ to: botId }) routes here.
+  routingThreads: z.record(stateId, stateId).default({}),
+  lastUsedAt: z.record(stateId, z.number()).default({}),
+  pinnedBotIds: z.array(stateId).default([]),
+  settledBotIds: z.array(stateId).default([]),
+  settledThreads: z.record(stateId, z.number()).default({}),
+  threadOrder: z
+    .record(stateId, z.array(stateId).refine((ids) => new Set(ids).size === ids.length, "a thread is listed twice"))
+    .default({}),
+  specialThreads: z
+    .record(stateId, specialThreadSchema)
+    .refine((specials) => Object.entries(specials).every(([threadId, special]) => special.threadId === threadId), "a Special thread is filed under another thread's ID")
+    .default({}),
+  dreamConfig: dreamConfigSchema.default({ ...DEFAULT_DREAM_CONFIG }),
+  dreamThreadId: stateId.nullable().default(null),
+  dreamState: z.record(stateId, botDreamStateSchema).default({}),
+  // Per thread: the coordinator thread whose bot message last assigned it work; turns there report back to it.
+  assignedBy: z.record(stateId, stateId).default({}),
+});
+type RuntimeState = z.infer<typeof runtimeStateSchema>;
+
+export class UnreadableStateError extends Error {}
 
 export function resolveProjectPath(project: ProjectSummary): string {
   const defaultSource = project.sources?.find((source) => source.isDefault) ?? project.sources?.[0];
@@ -187,7 +183,8 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
   // Dream threads whose turn outlived its run; they stay Dream threads with no session, so their calls are refused.
   // shortcut: in-memory, which is enough because a restart ends the turns it guards against.
   const retiredDreamThreads = new Set<string>();
-  let stagedCompose: { botId: string; projectId: string; expiresAt: number } | null = null;
+  // threadId is set once a thread was created for it but could not take it yet: only that thread may.
+  let stagedCompose: { botId: string; projectId: string; expiresAt: number; threadId?: string } | null = null;
 
   function ensureDirs(): void {
     mkdirSync(rootDir, { recursive: true });
@@ -195,95 +192,50 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
   }
 
   function loadState(): RuntimeState {
-    if (!existsSync(statePath)) {
-      return {
-        threadBindings: {},
-        lastViewed: {},
-        routingThreads: {},
-        lastUsedAt: {},
-        pinnedBotIds: [],
-        settledBotIds: [],
-        settledThreads: {},
-        threadOrder: {},
-        specialThreads: {},
-        dreamConfig: { ...DEFAULT_DREAM_CONFIG },
-        dreamThreadId: null,
-        dreamState: {},
-        assignedBy: {},
-      };
-    }
+    if (!existsSync(statePath)) return runtimeStateSchema.parse({});
+    let raw: Buffer;
     try {
-      const parsed = JSON.parse(readFileSync(statePath, "utf8")) as Partial<RuntimeState>;
-      const dc = parsed.dreamConfig;
-      const rawThreadOrder =
-        parsed.threadOrder && typeof parsed.threadOrder === "object" && !Array.isArray(parsed.threadOrder)
-          ? parsed.threadOrder
-          : {};
-      const cleanThreadOrder: Record<string, string[]> = {};
-      for (const [botId, ids] of Object.entries(rawThreadOrder)) {
-        if (!Array.isArray(ids)) continue;
-        const validIds = ids.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
-        if (validIds.length > 0) cleanThreadOrder[botId] = [...new Set(validIds)];
-      }
-
-      const rawSpecials =
-        parsed.specialThreads && typeof parsed.specialThreads === "object" && !Array.isArray(parsed.specialThreads)
-          ? parsed.specialThreads
-          : {};
-      const cleanSpecials: Record<string, SpecialThreadRecord> = {};
-      for (const [threadId, value] of Object.entries(rawSpecials)) {
-        const res = specialThreadSchema.safeParse(value);
-        if (res.success && res.data.threadId === threadId) {
-          cleanSpecials[threadId] = res.data;
-        }
-      }
-
-      return {
-        threadBindings: idMap(parsed.threadBindings),
-        lastViewed: idMap(parsed.lastViewed),
-        routingThreads: idMap(parsed.routingThreads),
-        lastUsedAt: timeMap(parsed.lastUsedAt),
-        pinnedBotIds: Array.isArray(parsed.pinnedBotIds) ? parsed.pinnedBotIds.filter((x): x is string => typeof x === "string") : [],
-        settledBotIds: Array.isArray(parsed.settledBotIds) ? parsed.settledBotIds.filter((x): x is string => typeof x === "string") : [],
-        settledThreads: timeMap(parsed.settledThreads),
-        threadOrder: cleanThreadOrder,
-        specialThreads: cleanSpecials,
-        dreamConfig: {
-          enabled: Boolean(dc?.enabled),
-          providerId: typeof dc?.providerId === "string" ? dc.providerId : "",
-          model: typeof dc?.model === "string" ? dc.model : "",
-          intervalMinutes: typeof dc?.intervalMinutes === "number" && dc.intervalMinutes >= 5 ? dc.intervalMinutes : 60,
-        },
-        dreamThreadId: typeof parsed.dreamThreadId === "string" && parsed.dreamThreadId ? parsed.dreamThreadId : null,
-        dreamState: Object.fromEntries(
-          Object.entries(isRecord(parsed.dreamState) ? parsed.dreamState : {})
-            .filter((entry): entry is [string, BotDreamState] => isRecord(entry[1]))
-            .map(([botId, dream]) => [botId, { ...dream, processedThreadSeq: isRecord(dream.processedThreadSeq) ? dream.processedThreadSeq : {} }]),
-        ),
-        assignedBy: idMap(parsed.assignedBy),
-      };
-    } catch {
-      return {
-        threadBindings: {},
-        lastViewed: {},
-        routingThreads: {},
-        lastUsedAt: {},
-        pinnedBotIds: [],
-        settledBotIds: [],
-        settledThreads: {},
-        threadOrder: {},
-        specialThreads: {},
-        dreamConfig: { ...DEFAULT_DREAM_CONFIG },
-        dreamThreadId: null,
-        dreamState: {},
-        assignedBy: {},
-      };
+      raw = readFileSync(statePath);
+    } catch (error) {
+      unreadableState(null, error instanceof Error ? error.message : String(error));
     }
+    let json: unknown;
+    try {
+      // Fatal: a byte that is not UTF-8 would otherwise be read as U+FFFD and saved over the original.
+      // The decoder drops a BOM.
+      json = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+    } catch (error) {
+      unreadableState(raw, error instanceof Error ? error.message : String(error));
+    }
+    const result = runtimeStateSchema.safeParse(json);
+    if (!result.success) {
+      const issue = result.error.issues[0]!;
+      unreadableState(raw, `${issue.path.join(".") || "the file"}: ${issue.message}`);
+    }
+    return result.data;
+  }
+
+  // A state file that does not read is never reset or written over: everything that reads state fails
+  // until it is fixed or removed, and a copy is kept in case it is removed.
+  function unreadableState(raw: Buffer | null, reason: string): never {
+    let kept = "it could not be opened to keep a copy";
+    if (raw !== null) {
+      const copy = join(rootDir, `.state.json.unreadable-${createHash("sha256").update(raw).digest("hex").slice(0, 12)}`);
+      kept = `a copy is at ${copy}`;
+      try {
+        if (!existsSync(copy)) atomicWrite(copy, raw);
+      } catch (error) {
+        kept = `no copy could be kept (${error instanceof Error ? error.message : String(error)})`;
+      }
+    }
+    throw new UnreadableStateError(`Project Bots state ${statePath} cannot be read (${reason}); ${kept}. Nothing is saved until the file is fixed or removed.`);
   }
 
   function saveState(state: RuntimeState): void {
+    // What is saved must read back: a write the schema rejects fails here, not on every later read.
+    const checked = runtimeStateSchema.parse(state);
     ensureDirs();
-    atomicWrite(statePath, `${JSON.stringify(state, null, 2)}\n`);
+    atomicWrite(statePath, `${JSON.stringify(checked, null, 2)}\n`);
   }
 
   function projectBotFilePath(projectPath: string): { fileHash: string; filePath: string } {
@@ -340,7 +292,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     const parsed = parseBotMarkdown(readFileSync(filePath, "utf8"));
     const fm = parsed.frontmatter;
     return {
-      id: typeof fm.id === "string" && fm.id ? fm.id : defaultId,
+      id: stateId.safeParse(fm.id).success ? (fm.id as string) : defaultId,
       kind: "project",
       name: typeof fm.name === "string" && fm.name.trim() ? fm.name.trim() : project.name,
       role: typeof fm.role === "string" ? fm.role : "Project Bot",
@@ -371,6 +323,13 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     return { bot: readProjectBot(project), created: true };
   }
 
+  // Rewriting a file whose frontmatter did not parse would drop what was left unread (a multi-line soul,
+  // or frontmatter read as memory), so the write is refused until the file is fixed by hand.
+  function assertRewritable(filePath: string): void {
+    const error = parseBotMarkdown(readFileSync(filePath, "utf8")).frontmatterError;
+    if (error) throw new Error(`Not saved: bot file ${filePath} has frontmatter this plugin cannot read (${error}). Fix the file by hand, then try again.`);
+  }
+
   function updateProjectBot(
     project: ProjectSummary,
     patch: { name?: string; role?: string; avatar?: BotAvatar; soul?: string; memory?: string },
@@ -393,6 +352,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
       updatedAt: now,
     };
     const nextBody = patch.memory !== undefined ? patch.memory : bot.memory;
+    assertRewritable(bot.filePath);
     atomicWrite(bot.filePath, serializeBotMarkdown(nextFm, nextBody));
     return readProjectBot(project);
   }
@@ -412,7 +372,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     const name = typeof fm.name === "string" && fm.name.trim() ? fm.name.trim() : botId;
     const role = typeof fm.role === "string" ? fm.role : "Coordinator";
     return {
-      id: typeof fm.id === "string" && fm.id ? fm.id : botId,
+      id: stateId.safeParse(fm.id).success ? (fm.id as string) : botId,
       kind: "unaffiliated",
       name,
       role,
@@ -493,12 +453,15 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
       updatedAt: now,
     };
     const nextBody = patch.memory !== undefined ? patch.memory : existing.memory;
+    assertRewritable(existing.filePath);
     atomicWrite(existing.filePath, serializeBotMarkdown(nextFm, nextBody));
     return readUnaffiliatedBot(botId)!;
   }
 
   function deleteUnaffiliatedBot(botId: string): void {
     const dir = unaffiliatedDir(botId);
+    // When state cannot be read nothing is deleted; when the files cannot be removed the bot keeps its state.
+    loadState();
     if (existsSync(dir)) {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -575,8 +538,11 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     bot: { kind: "project"; project: ProjectSummary } | { kind: "unaffiliated"; botId: string },
     op: MemoryOperation,
   ): { bot: BotRecord; changed: boolean; summary: string } {
+    // Checked before the operation, so a write that cannot be saved never reaches the memory limit and its compaction.
+    const writes = op.action !== "read";
     if (bot.kind === "project") {
       const current = ensureProjectBot(bot.project).bot;
+      if (writes) assertRewritable(current.filePath);
       const result = applyMemoryOperation(current.memory, op);
       if (!result.changed) return { bot: current, changed: false, summary: result.summary };
       const updated = updateProjectBot(bot.project, { memory: result.body });
@@ -584,6 +550,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     }
     const current = readUnaffiliatedBot(bot.botId);
     if (!current) throw new Error(`Unaffiliated bot ${bot.botId} not found.`);
+    if (writes) assertRewritable(current.filePath);
     const result = applyMemoryOperation(current.memory, op);
     if (!result.changed) return { bot: current, changed: false, summary: result.summary };
     const updated = updateUnaffiliatedBot(bot.botId, { memory: result.body });
@@ -755,7 +722,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     return Object.entries(loadState().settledThreads).map(([threadId, settledAt]) => ({ threadId, settledAt }));
   }
 
-  function getDreamConfig(): DreamConfig {
+  function getDreamConfig(): DreamConfigDto {
     return loadState().dreamConfig;
   }
 
@@ -779,7 +746,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     saveState(state);
   }
 
-  function setDreamConfig(config: DreamConfig): DreamConfig {
+  function setDreamConfig(config: DreamConfigDto): DreamConfigDto {
     const state = loadState();
     state.dreamConfig = {
       enabled: Boolean(config.enabled),
@@ -800,9 +767,9 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
   function allDreamStates(): Array<{ botId: string; lastDreamAt: number | null; lastDreamSummary: string | null; lastDreamError: string | null }> {
     return Object.entries(loadState().dreamState).map(([botId, s]) => ({
       botId,
-      lastDreamAt: s.lastDreamAt ?? null,
-      lastDreamSummary: s.lastDreamSummary ?? null,
-      lastDreamError: s.lastDreamError ?? null,
+      lastDreamAt: s.lastDreamAt,
+      lastDreamSummary: s.lastDreamSummary,
+      lastDreamError: s.lastDreamError,
     }));
   }
 
@@ -861,6 +828,12 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     return Object.entries(loadState().lastViewed).map(([botId, threadId]) => ({ botId, threadId }));
   }
 
+  // Called before spawning a thread whose start is then saved in state, so an unreadable state fails the call
+  // before the thread exists.
+  function assertStateReadable(): void {
+    loadState();
+  }
+
   function stageStart(token: string, start: Omit<PendingStart, "createdAt">): void {
     // Prune stale tokens older than 10 minutes
     const cutoff = Date.now() - 10 * 60 * 1000;
@@ -870,14 +843,18 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     pendingStarts.set(token, { ...start, createdAt: Date.now() });
   }
 
-  function consumeStart(token: string): PendingStart | null {
-    const value = pendingStarts.get(token) ?? null;
-    if (value) pendingStarts.delete(token);
-    return value;
+  // Binds the thread to the coordinator its start was staged for. The start stays staged when the binding
+  // cannot be saved, so a later dispatch of the thread still binds it.
+  function takeStart(token: string, threadId: string): PendingStart | null {
+    const start = pendingStarts.get(token) ?? null;
+    if (!start) return null;
+    if (start.kind === "unaffiliated") bindThread(threadId, start.botId);
+    pendingStarts.delete(token);
+    return start;
   }
 
   function setThreadOrder(botId: string, threadIds: string[]): string[] {
-    const deduped = [...new Set(threadIds.filter((t) => typeof t === "string" && t.trim().length > 0))];
+    const deduped = [...new Set(threadIds.filter((t) => stateId.safeParse(t).success))];
     const state = loadState();
     state.threadOrder[botId] = deduped;
     saveState(state);
@@ -889,10 +866,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
   }
 
   function allThreadOrders(): Array<{ botId: string; threadIds: string[] }> {
-    return Object.entries(loadState().threadOrder).map(([botId, threadIds]) => ({
-      botId,
-      threadIds: Array.isArray(threadIds) ? threadIds : [],
-    }));
+    return Object.entries(loadState().threadOrder).map(([botId, threadIds]) => ({ botId, threadIds }));
   }
 
   function setSpecialThread(input: {
@@ -979,16 +953,29 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     stagedCompose = { botId, projectId, expiresAt: Date.now() + 10 * 60 * 1000 };
   }
 
-  function consumeComposeTarget(projectId: string): string | null {
+  // Binds the thread to the coordinator staged for it, if any. It stays staged when the binding cannot be saved.
+  function takeComposeTarget(projectId: string, threadId: string): string | null {
     if (!stagedCompose) return null;
-    if (Date.now() > stagedCompose.expiresAt) {
+    // A target held for its thread waits however long that thread does; staging another replaces it.
+    if (!stagedCompose.threadId && Date.now() > stagedCompose.expiresAt) {
       stagedCompose = null;
       return null;
     }
-    if (stagedCompose.projectId !== projectId) return null;
-    const botId = stagedCompose.botId;
+    if (stagedCompose.projectId !== projectId || (stagedCompose.threadId ?? threadId) !== threadId) return null;
+    const { botId } = stagedCompose;
+    const exists = readUnaffiliatedBot(botId) !== null;
+    try {
+      if (exists) bindThread(threadId, botId);
+    } catch (error) {
+      holdComposeTarget(projectId, threadId);
+      throw error;
+    }
     stagedCompose = null;
-    return botId;
+    return exists ? botId : null;
+  }
+
+  function holdComposeTarget(projectId: string, threadId: string): void {
+    if (stagedCompose?.projectId === projectId) stagedCompose.threadId ??= threadId;
   }
 
   return {
@@ -1046,10 +1033,13 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     clearDreamSession,
     stageDreamStart,
     consumeDreamStart,
+    assertStateReadable,
+    assertRewritable,
     stageStart,
-    consumeStart,
+    takeStart,
     stageComposeTarget,
-    consumeComposeTarget,
+    takeComposeTarget,
+    holdComposeTarget,
   };
 }
 

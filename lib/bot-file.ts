@@ -29,6 +29,8 @@ export type BotFrontmatter = {
 export type ParsedBotFile = {
   frontmatter: Partial<BotFrontmatter>;
   body: string;
+  // Why frontmatter was left unread (a hand edit this parser does not read); null when it all parsed.
+  frontmatterError: string | null;
 };
 
 export const MEMORY_MAX_CHARS = 12000;
@@ -84,7 +86,7 @@ function formatYamlScalar(value: string | number | boolean): string {
     value === "" ||
     /[\n\r\t:#"'[\]{},&*?|>!%@`\\]/.test(value) ||
     /^\s|\s$/.test(value) ||
-    /^(true|false|null|~|-?\d+(\.\d+)?)$/i.test(value)
+    yamlReadsOtherwise(value)
   ) {
     return JSON.stringify(value);
   }
@@ -113,48 +115,101 @@ function parseYamlScalar(raw: string): string | number | boolean {
   return trimmed;
 }
 
+// The frontmatter keys, in the order they are written; a key outside them would be lost on a rewrite.
+const FRONTMATTER_KEYS = [
+  "id",
+  "kind",
+  "projectId",
+  "projectPath",
+  "name",
+  "role",
+  "color",
+  "shape",
+  "expression",
+  "motion",
+  "soul",
+  "createdAt",
+  "updatedAt",
+] as const satisfies ReadonlyArray<keyof BotFrontmatter>;
+const KNOWN_KEYS = new Set<string>(FRONTMATTER_KEYS);
+const NUMBER_KEYS = new Set<string>(["createdAt", "updatedAt"] satisfies Array<keyof BotFrontmatter>);
+
+// Whether YAML reads a plain value as something other than its text: empty, a block, list, map, alias, tag
+// or comment, a "key: value" inside it, or a null, boolean, number or timestamp (YAML 1.1 forms too).
+function yamlReadsOtherwise(value: string): boolean {
+  return (
+    value === "" ||
+    /^[,[\]{}#&*!|>'"%@`]/.test(value) ||
+    /^[-?:](\s|$)/.test(value) ||
+    /\s#|:(\s|$)/.test(value) ||
+    /^(~|null|true|false|yes|no|on|off|y|n)$/i.test(value) ||
+    /^\d{4}-\d\d?-\d\d?([Tt\s]|$)/.test(value) ||
+    /^[-+]?(\d[\d_]*(\.[\d_]*)?([eE][-+]?\d+)?|\.\d[\d_]*([eE][-+]?\d+)?|\.inf|\.nan|0x[\da-f_]+|0o[0-7_]+|0b[01_]+|\d+(:[0-5]?\d)+)$/i.test(value)
+  );
+}
+
+// Why a frontmatter value was not read as a one-line scalar, or null when it was.
+function unreadValue(key: string, raw: string, seen: ReadonlySet<string>): string | null {
+  if (!KNOWN_KEYS.has(key)) return `"${key}" is not a key this plugin writes`;
+  if (seen.has(key)) return `"${key}" appears twice`;
+  const value = raw.trim();
+  if (/^["']/.test(value)) {
+    if (value.length < 2 || !value.endsWith(value[0]!)) return `"${key}" has an unclosed quote`;
+    if (value.startsWith("'") && value.slice(1, -1).replaceAll("''", "").includes("'")) return `"${key}" has an unclosed quote`;
+    if (value.startsWith('"')) {
+      try {
+        JSON.parse(value);
+      } catch {
+        return `"${key}" is not a valid quoted string`;
+      }
+    }
+  } else if (NUMBER_KEYS.has(key) ? !/^-?(0|[1-9]\d*)$/.test(value) : yamlReadsOtherwise(value)) {
+    return `"${key}" is not a plain one-line value`;
+  }
+  if (typeof parseYamlScalar(value) !== (NUMBER_KEYS.has(key) ? "number" : "string")) return `"${key}" has a value of another type`;
+  return null;
+}
+
 export function parseBotMarkdown(raw: string): ParsedBotFile {
-  const normalized = raw.replace(/\r\n/g, "\n");
+  const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const asBody = (frontmatterError: string | null): ParsedBotFile => ({
+    frontmatter: {},
+    body: normalized.trim() ? `${normalized.trim()}\n` : "",
+    frontmatterError,
+  });
   if (!normalized.startsWith("---\n")) {
-    return { frontmatter: {}, body: normalized.trim() ? `${normalized.trim()}\n` : "" };
+    // A --- line with spaces around it, or after blank lines, still opens frontmatter for a reader.
+    const firstLine = normalized.split("\n").find((line) => line.trim());
+    return asBody(firstLine?.trim() === "---" ? "the frontmatter opens with a malformed --- line" : null);
   }
-  const endIndex = normalized.indexOf("\n---\n", 4);
+  const endIndex = normalized.indexOf("\n---\n", 3);
   const altEnd = endIndex === -1 && normalized.endsWith("\n---") ? normalized.length - 4 : endIndex;
-  if (altEnd === -1) {
-    return { frontmatter: {}, body: normalized.trim() ? `${normalized.trim()}\n` : "" };
-  }
-  const fmBlock = normalized.slice(4, altEnd);
+  if (altEnd === -1) return asBody("the frontmatter has no closing ---");
+  const fmBlock = normalized.slice(4, Math.max(4, altEnd));
   const bodyRaw = normalized.slice(altEnd + 5).replace(/^\n+/, "");
   const frontmatter: Record<string, unknown> = {};
-  for (const line of fmBlock.split("\n")) {
-    const match = line.match(/^([A-Za-z0-9_]+)\s*:\s*(.*)$/);
-    if (!match) continue;
-    const [, key, value] = match;
-    frontmatter[key!] = parseYamlScalar(value!);
+  let frontmatterError: string | null = null;
+  for (const [index, line] of fmBlock.split("\n").entries()) {
+    if (!line.trim()) continue;
+    // [^\n], not ".": a value may hold U+2028 or U+2029, which "." does not match.
+    const match = line.match(/^([A-Za-z0-9_]+)\s*:(\s[^\n]*|)$/);
+    // A comment line is not one either: a rewrite would drop it.
+    const seen = new Set(Object.keys(frontmatter));
+    const unread = match ? unreadValue(match[1]!, match[2]!, seen) : "it is not a one-line \"key: value\"";
+    if (unread) frontmatterError ??= `frontmatter line ${index + 2}: ${unread}`;
+    // A value it cannot rewrite is still read as written: the error only stops a rewrite.
+    if (match && KNOWN_KEYS.has(match[1]!) && !seen.has(match[1]!)) frontmatter[match[1]!] = parseYamlScalar(match[2]!);
   }
   return {
     frontmatter: frontmatter as Partial<BotFrontmatter>,
     body: bodyRaw,
+    frontmatterError,
   };
 }
 
 export function serializeBotMarkdown(fm: BotFrontmatter, body: string): string {
   const lines: string[] = ["---"];
-  const entries: Array<[string, string | number | undefined]> = [
-    ["id", fm.id],
-    ["kind", fm.kind],
-    ["projectId", fm.projectId],
-    ["projectPath", fm.projectPath],
-    ["name", fm.name],
-    ["role", fm.role],
-    ["color", fm.color],
-    ["shape", fm.shape],
-    ["expression", fm.expression],
-    ["motion", fm.motion],
-    ["soul", fm.soul],
-    ["createdAt", fm.createdAt],
-    ["updatedAt", fm.updatedAt],
-  ];
+  const entries = FRONTMATTER_KEYS.map((key) => [key, fm[key]] as const);
   for (const [key, value] of entries) {
     if (value === undefined) continue;
     lines.push(`${key}: ${formatYamlScalar(value)}`);

@@ -36,7 +36,7 @@ describe("bot-file frontmatter and memory operations", () => {
       shape: "blob",
       expression: "curious",
       motion: "calm",
-      soul: "Line one\nLine two with: colons",
+      soul: "Line one\nLine two with: colons\u2028and a line separator # not a comment",
       createdAt: 1000,
       updatedAt: 2000,
     };
@@ -44,6 +44,10 @@ describe("bot-file frontmatter and memory operations", () => {
     const parsed = parseBotMarkdown(serialized);
     expect(parsed.frontmatter).toEqual(fm);
     expect(parsed.body).toBe("## Facts\n- Uses Vitest\n");
+    // Names YAML would read as something else are written so they read back
+    for (const name of ["yes", "N", "1e5", "0x1F", ".inf", "-", "1_000", "12:30", "007", "2026-11-30", "You're Chief, R&D"]) {
+      expect(parseBotMarkdown(serializeBotMarkdown({ ...fm, name }, "")), name).toMatchObject({ frontmatter: { name }, frontmatterError: null });
+    }
   });
 
   it("supports fact, lesson, preference, add, append, forget, replace, read", () => {
@@ -195,6 +199,49 @@ const original = [
   "## Preferences",
 ].join("\n");
 const body = (...lines: string[]) => lines.join("\n");
+
+describe("parseBotMarkdown frontmatter errors", () => {
+  it("reads one-line key: value frontmatter and blank lines, and marks what it cannot read", () => {
+    expect(parseBotMarkdown("\uFEFF---\nname: R&D Bot\n\nrole: \"Lead\"\nsoul: You're Chief, a coordinator.\n---\nBody\n")).toEqual({
+      frontmatter: { name: "R&D Bot", role: "Lead", soul: "You're Chief, a coordinator." },
+      body: "Body\n",
+      frontmatterError: null,
+    });
+    expect(parseBotMarkdown("---\n---\nBody\n")).toEqual({ frontmatter: {}, body: "Body\n", frontmatterError: null });
+    expect(parseBotMarkdown("Body only\n").frontmatterError).toBeNull();
+    const unread = [
+      "---\nname: Chief\nBody\n",
+      "--- \nname: Chief\n---\nBody\n",
+      "\n---\nname: Chief\n---\nBody\n",
+      "---\nsoul: |\n  Line one.\n---\n",
+      "---\nsoul: >-\n---\n",
+      "---\nname: Chief\n  continued\n---\n",
+      "---\nmodel: opus\n---\n",
+      "---\nname: A\nname: B\n---\n",
+      '---\nsoul: "You are X.\nNote: be brief."\n---\n',
+      '---\nsoul: "bad \\q escape"\n---\n',
+      "---\nsoul: 'You are X.\n---\n",
+      "---\nrole: 'Lead' ops'\n---\n",
+      // Comments, which a rewrite would drop
+      "---\n# a note\nname: Chief\n---\n",
+      "---\nname: Chief # a note\n---\n",
+      "---\nrole: # a note\n---\n",
+      // Plain values YAML reads as something else, or of another type than the key's
+      "---\nrole: ~\n---\n",
+      "---\nrole: yes\n---\n",
+      "---\nrole: 1e3\n---\n",
+      "---\nrole: 2026-11-30\n---\n",
+      "---\nrole: Lead: ops\n---\n",
+      "---\nrole: [a, b]\n---\n",
+      "---\nname:Chief\n---\n",
+      "---\ncreatedAt: 1.7e12\n---\n",
+      '---\ncreatedAt: "1000"\n---\n',
+    ];
+    for (const raw of unread) expect(parseBotMarkdown(raw).frontmatterError, raw).not.toBeNull();
+    // What it cannot rewrite is still read as written
+    expect(parseBotMarkdown("---\nname: Chief # lead\nname: Other\n---\n").frontmatter).toEqual({ name: "Chief # lead" });
+  });
+});
 
 describe("untracedMemoryBlocks", () => {
   it("accepts dropping whole entries and a code block, keeping the rest as written", () => {

@@ -3,7 +3,8 @@ import { z } from "zod";
 import { AVATAR_EXPRESSION_IDS, AVATAR_MOTION_IDS, AVATAR_SHAPE_IDS } from "./lib/appearance";
 import { newThreadRequestSchema } from "./lib/new-thread-request";
 
-const id = z.string().min(1);
+// The one ID rule, shared with the state file.
+export const id = z.string().regex(/^\S+$/, "an ID is empty or has a space");
 
 export const avatarSchema = z.object({
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/),

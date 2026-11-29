@@ -227,6 +227,8 @@ export async function runDreamForBot(
       const bot =
         target.kind === "project" ? store.ensureProjectBot(target.project).bot : store.readUnaffiliatedBot(target.bot.id);
       if (!bot) throw new Error(`Bot ${target.bot.id} no longer exists.`);
+      // A run whose writes would all be refused is not started.
+      store.assertRewritable(bot.filePath);
       if (options?.compact && bot.memory.length < COMPACT_TRIGGER_CHARS) {
         return { botId: bot.id, botName: bot.name, status: "skipped", processedConversations: 0, summary: "Memory is no longer near its limit." };
       }

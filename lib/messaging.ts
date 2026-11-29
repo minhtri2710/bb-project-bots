@@ -577,6 +577,7 @@ export async function sendBotMessage(
   }
 
   // 3. Auto-spawn a thread for the target bot so coordination works even on first contact
+  store.assertStateReadable();
   if (resolvedTarget.kind === "project") {
     const spawned = await bb.sdk.threads.spawn({
       projectId: resolvedTarget.project.id,
@@ -603,8 +604,8 @@ export async function sendBotMessage(
       },
     ],
   });
-  store.bindThread(spawned.id, targetBot.id);
-  store.consumeStart(token);
+  // Its first dispatch may have bound it already
+  if (!store.takeStart(token, spawned.id)) store.bindThread(spawned.id, targetBot.id);
   store.rememberViewed(targetBot.id, spawned.id);
   return delivered(spawned.id, true);
 }

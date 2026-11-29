@@ -10,7 +10,7 @@ import {
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
 import { createProjectBotsServer, type BotRecordDto } from "../server";
-import { projectBotHash } from "../lib/bot-file";
+import { projectBotHash, projectBotIdForPath } from "../lib/bot-file";
 import { COMPACT_TRIGGER_CHARS } from "../lib/dream-runner";
 
 type Project = Awaited<ReturnType<BbPluginApi["sdk"]["projects"]["get"]>>;
@@ -196,6 +196,62 @@ describe("bb-project-bots server", () => {
     expect(parsed.changed).toBe(true);
     expect(parsed.filePath).toBe(join(rootDir, `${projectBotHash("/work/alpha")}.md`));
     expect(readFileSync(parsed.filePath, "utf8")).toContain("- Always run migrations before tests");
+  });
+
+  it("binds a started coordinator thread even when its start token was pruned during a slow spawn", async () => {
+    const { personal, host, spawnMock } = await setup();
+    const chief = (await host.harness.behavior.callRpc("bot_create_unaffiliated", {
+      name: "Chief",
+      role: "Coordinator",
+      avatar: { color: "#6d5efc", shape: "blob", expression: "curious", motion: "calm" },
+    })) as BotRecordDto;
+    const create = () =>
+      host.harness.behavior.callRpc("conversation_create", {
+        kind: "unaffiliated",
+        botId: chief.id,
+        request: {
+          projectId: personal.id,
+          providerId: "pi",
+          model: "test",
+          reasoningLevel: "high",
+          permissionMode: "accept-edits",
+          executionInputSources: {},
+          environment: { type: "host", hostId: "host_1", workspace: { type: "personal" } },
+          input: [{ type: "text", text: "Hi", mentions: [] }],
+        },
+      }) as Promise<{ threadId: string }>;
+    const spawn = spawnMock.getMockImplementation()!;
+    spawnMock.mockImplementationOnce(async (args) => {
+      // Eleven minutes pass, and another start prunes this one's token
+      const now = Date.now() + 11 * 60_000;
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      await create();
+      return spawn(args);
+    });
+    const bindings = async () =>
+      ((await host.harness.behavior.callRpc("sidebar_state", null)) as { threadBindings: Array<{ threadId: string; botId: string }> }).threadBindings;
+    try {
+      const slow = await create();
+      expect(await bindings()).toContainEqual({ threadId: slow.threadId, botId: chief.id });
+
+      // The same for a thread a bot message starts
+      const scout = (await host.harness.behavior.callRpc("bot_create_unaffiliated", {
+        name: "Scout",
+        role: "Coordinator",
+        avatar: { color: "#6d5efc", shape: "blob", expression: "curious", motion: "calm" },
+      })) as BotRecordDto;
+      spawnMock.mockImplementationOnce(async (args) => {
+        vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 60_000);
+        await create();
+        return spawn(args);
+      });
+      const sent = JSON.parse(
+        String(await host.harness.behavior.callAgentTool("message", { to: scout.id, text: "Status?", newThread: true }, { threadId: slow.threadId, projectId: personal.id })),
+      ) as { threadId: string };
+      expect(await bindings()).toContainEqual({ threadId: sent.threadId, botId: scout.id });
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("creates unaffiliated coordinator bots in their own directory and delivers bot-to-bot messages via RPC", async () => {
@@ -507,6 +563,27 @@ describe("bb-project-bots server", () => {
     expect(backups.some((memory) => memory.includes("Late fact") && memory.includes("Later fact"))).toBe(true);
   });
 
+  it("keeps no compaction backup for a write the bot file then refuses", async () => {
+    const { alpha, threads, host, waitMock, rootDir } = await setup();
+    threads.set("thr_alpha_1", makeThreadResponse({ id: "thr_alpha_1", projectId: alpha.id }));
+    const memoryTool = (threadId: string, projectId: string, input: Record<string, unknown>) =>
+      host.harness.behavior.callAgentTool("update_memory_state", input, { threadId, projectId });
+    const alphaBotId = projectBotIdForPath("/work/alpha");
+    const file = join(rootDir, `${projectBotHash("/work/alpha")}.md`);
+    let refused: unknown = null;
+    waitMock.mockImplementationOnce(async ({ threadId }: { threadId: string }) => {
+      // The file is hand-edited during the run
+      writeFileSync(file, readFileSync(file, "utf8").replace(/^soul: /m, "model: opus\nsoul: "));
+      await memoryTool(threadId, "proj_personal", { action: "forget", text: "Old entry" }).catch((error: unknown) => (refused = error));
+      return { matched: true as const, target: { kind: "status" as const, status: "idle" as const }, threadId, status: "idle" as const };
+    });
+    await host.harness.behavior.callRpc("dream_config_set", { enabled: false, providerId: "pi", model: "test", intervalMinutes: 60 });
+    await memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Old entry" });
+    await memoryTool("thr_alpha_1", alpha.id, { action: "append", text: "x".repeat(9700) });
+    await vi.waitFor(() => expect(refused).toBeInstanceOf(Error));
+    expect(existsSync(join(rootDir, "compaction-backups", alphaBotId))).toBe(false);
+  });
+
   it("compacts memory near or over the limit through a Dream run, even with Dream Mode off", async () => {
     const { alpha, beta, personal, threads, outlines, host, spawnMock, sendMock, waitMock, rootDir } = await setup();
     threads.set("thr_alpha_1", makeThreadResponse({ id: "thr_alpha_1", projectId: alpha.id, status: "idle", updatedAt: Date.now() }));
@@ -793,6 +870,127 @@ describe("bb-project-bots server", () => {
       ctx.host.harness.behavior.callAgentTool("message", { to, text: "Status?" }, { threadId: chiefThread.id, projectId: ctx.personal.id });
     return { chief, chiefThread, inspect, tell };
   }
+
+  it("holds every message, with one logged error, while its state file cannot be read", async () => {
+    const ctx = await setup();
+    const { host, rootDir, personal, spawnMock, threads } = ctx;
+    const { chiefThread } = await setupCoordinatorThread(ctx);
+    const scout = (await host.harness.behavior.callRpc("bot_create_unaffiliated", {
+      name: "Scout",
+      role: "Coordinator",
+      avatar: { color: "#6d5efc", shape: "blob", expression: "curious", motion: "calm" },
+    })) as BotRecordDto;
+    await host.harness.behavior.callRpc("stage_compose_start", { botId: scout.id });
+    const statePath = join(rootDir, ".state.json");
+    const state = readFileSync(statePath, "utf8");
+    writeFileSync(statePath, "{");
+    const dispatch = () =>
+      host.harness.registrations.hooks["message.dispatch"]!(
+        makeMessageDispatchHookContext({ thread: { id: chiefThread.id, projectId: personal.id }, input: { blocks: [] } }),
+      );
+    const before = Date.now();
+    expect(await dispatch()).toMatchObject({ action: "wait", sendAt: expect.any(Number) });
+    expect(((await dispatch()) as { sendAt: number }).sendAt).toBeGreaterThan(before);
+    expect(host.harness.inspection.logEntries.filter((entry) => entry.level === "error")).toHaveLength(1);
+    expect(readFileSync(statePath, "utf8")).toBe("{");
+
+    // No coordinator thread is started that could not be bound
+    const spawns = spawnMock.mock.calls.length;
+    await expect(
+      host.harness.behavior.callRpc("conversation_create", {
+        kind: "unaffiliated",
+        botId: scout.id,
+        request: {
+          projectId: personal.id,
+          providerId: "pi",
+          model: "test",
+          reasoningLevel: "high",
+          permissionMode: "accept-edits",
+          executionInputSources: {},
+          environment: { type: "host", hostId: "host_1", workspace: { type: "personal" } },
+          input: [{ type: "text", text: "Hi", mentions: [] }],
+        },
+      }),
+    ).rejects.toThrow();
+    expect(spawnMock.mock.calls.length).toBe(spawns);
+
+    // Nor a project bot's thread
+    await expect(
+      host.harness.behavior.callRpc("conversation_create", {
+        kind: "project",
+        botId: projectBotIdForPath("/work/alpha"),
+        request: {
+          projectId: ctx.alpha.id,
+          providerId: "pi",
+          model: "test",
+          reasoningLevel: "high",
+          permissionMode: "accept-edits",
+          executionInputSources: {},
+          environment: { type: "project-default" },
+          input: [{ type: "text", text: "Hi", mentions: [] }],
+        },
+      }),
+    ).rejects.toThrow();
+    expect(spawnMock.mock.calls.length).toBe(spawns);
+
+    // A thread in another project that fails meanwhile leaves the coordinator staged for this one
+    const other = await host.bb.sdk.threads.spawn({ projectId: ctx.alpha.id, environment: { type: "project-default" }, input: [{ type: "text", text: "Hi", mentions: [] }] });
+    expect((await host.harness.behavior.emitThreadEvent("thread.created", { thread: other })).errors).not.toEqual([]);
+    writeFileSync(statePath, state);
+    const first = await host.bb.sdk.threads.spawn({
+      projectId: personal.id,
+      environment: { type: "host", workspace: { type: "personal" } },
+      input: [{ type: "text", text: "Hi", mentions: [] }],
+    });
+    await host.harness.behavior.emitThreadEvent("thread.created", { thread: first });
+    const bindings = async () =>
+      ((await host.harness.behavior.callRpc("sidebar_state", null)) as { threadBindings: Array<{ threadId: string; botId: string }> }).threadBindings;
+    expect(await bindings()).toContainEqual({ threadId: first.id, botId: scout.id });
+
+    // A thread created meanwhile cannot take the coordinator the user staged, and no later thread gets it;
+    // a linked thread that fails first does not hold it either
+    await host.harness.behavior.callRpc("stage_compose_start", { botId: scout.id });
+    writeFileSync(statePath, "{");
+    threads.set("thr_forked", makeThreadResponse({ id: "thr_forked", projectId: personal.id, parentThreadId: chiefThread.id }));
+    expect((await host.harness.behavior.emitThreadEvent("thread.created", { thread: threads.get("thr_forked")! })).errors).not.toEqual([]);
+    const root = await host.bb.sdk.threads.spawn({
+      projectId: personal.id,
+      environment: { type: "host", workspace: { type: "personal" } },
+      input: [{ type: "text", text: "Hi", mentions: [] }],
+    });
+    expect((await host.harness.behavior.emitThreadEvent("thread.created", { thread: root })).errors).not.toEqual([]);
+    writeFileSync(statePath, state);
+    const later = await host.bb.sdk.threads.spawn({
+      projectId: personal.id,
+      environment: { type: "host", workspace: { type: "personal" } },
+      input: [{ type: "text", text: "Hi", mentions: [] }],
+    });
+    await host.harness.behavior.emitThreadEvent("thread.created", { thread: later });
+    expect((await bindings()).find((b) => b.threadId === later.id)).toBeUndefined();
+    // Its held message, once sent, takes it
+    await host.harness.registrations.hooks["message.dispatch"]!(
+      makeMessageDispatchHookContext({ thread: { id: root.id, projectId: personal.id }, input: { blocks: [] } }),
+    );
+    expect(await bindings()).toContainEqual({ threadId: root.id, botId: scout.id });
+  });
+
+  it("starts no Dream run for a bot whose file it cannot rewrite", async () => {
+    const { rootDir, alpha, threads, host, spawnMock } = await setup();
+    await host.harness.behavior.callRpc("dream_config_set", { enabled: false, providerId: "pi", model: "test", intervalMinutes: 60 });
+    threads.set("thr_alpha_1", makeThreadResponse({ id: "thr_alpha_1", projectId: alpha.id }));
+    await host.harness.behavior.emitThreadEvent("thread.created", { thread: threads.get("thr_alpha_1")! });
+    const file = join(rootDir, `${projectBotHash("/work/alpha")}.md`);
+    writeFileSync(file, readFileSync(file, "utf8").replace(/^soul: .*$/m, "soul: |\n  Line one."));
+    const spawns = spawnMock.mock.calls.length;
+    const result = (await host.harness.behavior.callRpc("dream_run_now", {
+      kind: "project",
+      botId: projectBotIdForPath("/work/alpha"),
+      projectId: alpha.id,
+      force: true,
+    })) as { status: string };
+    expect(result.status).toBe("error");
+    expect(spawnMock.mock.calls.length).toBe(spawns);
+  });
 
   it("a message waits when its thread's owner cannot be read, instead of starting under the project bot", async () => {
     const ctx = await setup();
@@ -1526,36 +1724,6 @@ describe("bb-project-bots server", () => {
 
     const state = (await host.harness.behavior.callRpc("sidebar_state", null)) as { specialThreads: Array<{ threadId: string }> };
     expect(state.specialThreads.map((s) => s.threadId).sort()).toEqual([created.threadId, "thr_alpha_2"].sort());
-  });
-
-  it("ignores malformed specialThreads and threadOrder entries in .state.json", async () => {
-    const { rootDir, host } = await setup();
-    const { writeFileSync } = await import("node:fs");
-    writeFileSync(
-      join(rootDir, ".state.json"),
-      JSON.stringify({
-        threadOrder: { bot_ok: ["thr_1", 123, ""], bot_bad: "not-an-array" },
-        specialThreads: {
-          thr_bad: { threadId: "thr_bad", name: 42, icon: "invalid" },
-          thr_mismatch: {
-            threadId: "thr_other",
-            botId: "bot_1",
-            name: "Lander",
-            icon: "merge",
-            instruction: "hi",
-            createdAt: 1,
-            updatedAt: 1,
-          },
-        },
-      }),
-      "utf8",
-    );
-    const state = (await host.harness.behavior.callRpc("sidebar_state", null)) as {
-      threadOrder: Array<{ botId: string; threadIds: string[] }>;
-      specialThreads: unknown[];
-    };
-    expect(state.specialThreads).toEqual([]);
-    expect(state.threadOrder).toEqual([{ botId: "bot_ok", threadIds: ["thr_1"] }]);
   });
 
   it("creates Special threads directly on project bots; cross-project delivery needs the exact thread ID", async () => {

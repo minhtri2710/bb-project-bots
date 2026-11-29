@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { BbPluginApi, PluginAgentConfigurationContext } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision, PluginAgentConfigurationContext, PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   dismissMessageToolSchema,
@@ -15,7 +15,7 @@ import {
   type SpecialThreadSetInput,
 } from "./contract";
 import { buildBotInstructions, MEMORY_TOOL_GUIDANCE } from "./lib/bot-instructions";
-import { createBotStore, type BotRecord, type ProjectSummary } from "./lib/bot-store";
+import { createBotStore, UnreadableStateError, type BotRecord, type ProjectSummary } from "./lib/bot-store";
 import { HOUR_MS } from "./lib/completion";
 import { COMPACT_TRIGGER_CHARS, DREAM_MARKER, createCompactionRequester, runDreamForBot, runDreamSweep } from "./lib/dream-runner";
 import { MEMORY_MAX_CHARS, MemoryLimitError, applyMemoryOperation } from "./lib/bot-file";
@@ -433,6 +433,8 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
             }
             // Memory that is not yet recoverable is kept before a compaction write overwrites it.
             if (next !== null && before !== session.recoverable) {
+              // Not for a write the file then refuses
+              store.assertRewritable(target.bot.filePath);
               store.backupMemory(target.bot.id, before);
               session = { ...session, recoverable: before };
               store.registerDreamSession(ctx.threadId, session);
@@ -511,7 +513,19 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
     });
 
     // Bind new unaffiliated bot threads & dream sessions on first dispatch, and auto-generate project bot files
-    bb.experimental_hooks.on("message.dispatch", async (ctx) => {
+    // shortcut: grows by one message per distinct unreadable file content, fine for a hand-fixed file.
+    const loggedUnreadableState = new Set<string>();
+    // With its state unreadable no thread's bot is known, so every message waits, its row naming the file
+    // to fix, and is tried again. The user's Send now skips the wait, and the turn runs without its bot.
+    bb.experimental_hooks.on("message.dispatch", (ctx) =>
+      dispatchDecision(ctx).catch((error: unknown) => {
+        if (!(error instanceof UnreadableStateError)) throw error;
+        if (!loggedUnreadableState.has(error.message)) bb.log.error(`message.dispatch: ${error.message}`);
+        loggedUnreadableState.add(error.message);
+        return { action: "wait" as const, reason: error.message, sendAt: Date.now() + OWNER_RETRY_MS };
+      }),
+    );
+    async function dispatchDecision(ctx: MessageDispatchHookContext): Promise<MessageDispatchHookDecision> {
       // Any new message dispatched to a settled thread wakes it automatically
       store.setThreadSettled(ctx.thread.id, false);
       for (const block of ctx.input.blocks) {
@@ -526,9 +540,8 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         }
         const token = block.text.match(START_MARKER)?.[1];
         if (!token) continue;
-        const staged = store.consumeStart(token);
+        const staged = store.takeStart(token, ctx.thread.id);
         if (staged && staged.kind === "unaffiliated") {
-          store.bindThread(ctx.thread.id, staged.botId);
           store.touchUsed(staged.botId);
           publish();
           return { action: "proceed" };
@@ -551,9 +564,8 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         return { action: "proceed" };
       }
 
-      const stagedBotId = store.consumeComposeTarget(ctx.thread.projectId);
-      if (stagedBotId && store.readUnaffiliatedBot(stagedBotId)) {
-        store.bindThread(ctx.thread.id, stagedBotId);
+      const stagedBotId = store.takeComposeTarget(ctx.thread.projectId, ctx.thread.id);
+      if (stagedBotId) {
         store.rememberViewed(stagedBotId, ctx.thread.id);
         publish();
         return { action: "proceed" };
@@ -568,9 +580,19 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         if (created) publish();
       }
       return { action: "proceed" };
-    });
+    }
 
-    bb.events.on("thread.created", async ({ thread }) => {
+    bb.events.on("thread.created", ({ thread }) =>
+      threadCreated(thread).catch((error: unknown) => {
+        // The coordinator staged for this thread waits for its first dispatch, not for the next thread in its project.
+        // Only a root may take one (a linked thread inherits its owner).
+        if (error instanceof UnreadableStateError && !thread.parentThreadId && !thread.sourceThreadId) {
+          store.holdComposeTarget(thread.projectId, thread.id);
+        }
+        throw error;
+      }),
+    );
+    async function threadCreated(thread: PluginThreadEventPayloads["thread.created"]["thread"]): Promise<void> {
       if (thread.visibility === "hidden" || store.getDreamSession(thread.id) || store.isDreamThread(thread.id)) return;
       let inherited: string | null = null;
       let unread = false;
@@ -588,9 +610,8 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       // Unread, a linked thread may inherit a coordinator; the first dispatch reads it again, and waits.
       // A root inherits nothing, so the coordinator the user staged for the thread they compose is its.
       if (unread && (thread.parentThreadId || thread.sourceThreadId)) return;
-      const stagedBotId = store.consumeComposeTarget(thread.projectId);
-      if (stagedBotId && store.readUnaffiliatedBot(stagedBotId)) {
-        store.bindThread(thread.id, stagedBotId);
+      const stagedBotId = store.takeComposeTarget(thread.projectId, thread.id);
+      if (stagedBotId) {
         store.rememberViewed(stagedBotId, thread.id);
         publish();
         return;
@@ -602,7 +623,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         store.touchUsed(bot.id);
         if (created) publish();
       }
-    });
+    }
 
     // A deletion BB reports drops the thread's runtime state and open questions here; the reconcile pass
     // after each lifecycle sweep catches the ones it does not report.
@@ -1111,6 +1132,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           const projects = await listStandardProjects(bb);
           const project = projects.find((p) => p.id === request.projectId);
           if (project) store.ensureProjectBot(project);
+          store.assertStateReadable();
           const thread = await bb.sdk.threads.spawn(request);
           store.rememberViewed(botId, thread.id);
           publish();
@@ -1121,6 +1143,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         if (!bot) throw new Error("Unaffiliated bot not found.");
         const personalProjectId = await getPersonalProjectId(bb);
         const token = randomUUID();
+        store.assertStateReadable();
         store.stageStart(token, { botId: bot.id, kind: "unaffiliated", projectId: personalProjectId });
         const thread = await bb.sdk.threads.spawn({
           ...request,
@@ -1135,8 +1158,8 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
             },
           ],
         });
-        store.bindThread(thread.id, bot.id);
-        store.consumeStart(token);
+        // Its first dispatch may have bound it already
+        if (!store.takeStart(token, thread.id)) store.bindThread(thread.id, bot.id);
         store.rememberViewed(bot.id, thread.id);
         publish();
         return { threadId: thread.id };

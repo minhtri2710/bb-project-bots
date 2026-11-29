@@ -430,7 +430,8 @@ export async function runLifecycleSweep(
       try {
         store.forgetState({
           botIds: botShared ? [] : [botId],
-          threadIds: [...projectHidden, ...projectArchived].map((t) => t.id),
+          // The last reads, the ones the deletion was decided on
+          threadIds: [...archivedAgain, ...liveAgain].map((t) => t.id),
         });
       } catch (error) {
         bb.log.warn(
