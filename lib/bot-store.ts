@@ -111,6 +111,10 @@ export type DreamSessionTarget = {
   staleReplace?: boolean;
   // Size of memory after the agent's own last write; later bot writes do not count against the run.
   ownWriteChars?: number;
+  // An automatic compaction, which may only condense the memory it was given.
+  compaction?: boolean;
+  // The last memory of a compaction that is recoverable: backed up, or written by the agent from such.
+  recoverable?: string;
 };
 
 type PendingStart = {
@@ -484,6 +488,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     if (existsSync(dir)) {
       rmSync(dir, { recursive: true, force: true });
     }
+    rmSync(join(rootDir, "compaction-backups", botId), { recursive: true, force: true });
     forgetState({ botIds: [botId] });
   }
 
@@ -552,6 +557,17 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     if (!result.changed) return { bot: current, changed: false, summary: result.summary };
     const updated = updateUnaffiliatedBot(bot.botId, { memory: result.body });
     return { bot: updated, changed: true, summary: result.summary };
+  }
+
+  // Memory a compaction is about to overwrite, kept so a bad compaction can be undone by hand.
+  // shortcut: one file per compaction, never pruned; prune old ones if compactions become frequent.
+  function backupMemory(botId: string, memory: string): string {
+    assertSafeBotId(botId);
+    const dir = join(rootDir, "compaction-backups", botId);
+    mkdirSync(dir, { recursive: true });
+    const filePath = join(dir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.md`);
+    atomicWrite(filePath, memory);
+    return filePath;
   }
 
   function bindThread(threadId: string, unaffiliatedBotId: string): boolean {
@@ -931,6 +947,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     deleteUnaffiliatedBot,
     forgetState,
     updateBotMemory,
+    backupMemory,
     bindThread,
     bindThreads,
     threadBinding,

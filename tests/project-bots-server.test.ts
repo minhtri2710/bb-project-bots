@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -422,14 +422,95 @@ describe("bb-project-bots server", () => {
     expect(dream2.processedConversations).toBe(0);
   });
 
+  it("refuses a compaction that adds an entry, and keeps the memory it replaced", async () => {
+    const { alpha, threads, host, waitMock, rootDir } = await setup();
+    const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;
+    threads.set("thr_alpha_1", makeThreadResponse({ id: "thr_alpha_1", projectId: alpha.id }));
+    const memoryTool = (threadId: string, projectId: string, input: Record<string, unknown>) =>
+      host.harness.behavior.callAgentTool("update_memory_state", input, { threadId, projectId });
+    const memoryOf = async () =>
+      (JSON.parse(String(await memoryTool("thr_alpha_1", alpha.id, { action: "read" }))) as { memory: string }).memory;
+    const refused: string[] = [];
+    let condensed = "";
+    let done = false;
+    let release = () => {};
+    const memoryRead = new Promise<void>((resolve) => (release = resolve));
+    // A fake Dream agent that first invents a claim, then condenses what is there
+    waitMock.mockImplementation(async ({ threadId }: { threadId: string }) => {
+      await memoryRead;
+      // A write that changes nothing leaves the memory the agent's own to no one: the next write still backs it up
+      await memoryTool(threadId, "proj_personal", { action: "forget", text: "No such entry" }).catch(() => {});
+      // Two writes in a row: the second overwrites only the agent's own write, so it needs no backup
+      const forgot = JSON.parse(String(await memoryTool(threadId, "proj_personal", { action: "forget", text: "Old entry" }))) as { summary: string };
+      // It reports what the forget removed, though the checked body is saved whole
+      expect(forgot.summary).toContain("Old entry");
+      await memoryTool(threadId, "proj_personal", { action: "forget", text: "Older entry" });
+      const { memory } = JSON.parse(String(await memoryTool(threadId, "proj_personal", { action: "read" }))) as { memory: string };
+      const tagged = memory.split("\n").find((line) => line.includes("list_wiki_repos"))!;
+      const tag = tagged.match(/\[[^\]]+\]/)![0];
+      for (const input of [
+        { action: "fact", text: "Devin MCP works from Chief of Staff" },
+        // Forgetting a line would join its condition to the line above
+        { action: "forget", text: "Restart the queue" },
+        { action: "replace", text: `## Facts\n${tagged}\n- Devin MCP works from Chief of Staff, list_wiki_repos returns 4 repos ${tag}\n\n## Lessons\n\n## Preferences\n` },
+      ]) {
+        await memoryTool(threadId, "proj_personal", input).then(
+          () => {},
+          (error: Error) => refused.push(error.message),
+        );
+      }
+      // The bot writes after the agent's first write; the agent reads it and drops it too
+      await memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Written mid-run" });
+      await memoryTool(threadId, "proj_personal", { action: "read" });
+      condensed = `## Facts\n${tagged}\n\n## Lessons\n\n## Preferences\n`;
+      await memoryTool(threadId, "proj_personal", { action: "replace", text: condensed });
+      // Forgetting the bot's writes without a read backs them up once; the second forget is on the agent's own write
+      await memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Late fact" });
+      await memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Later fact" });
+      for (const text of ["Late fact", "Later fact"]) await memoryTool(threadId, "proj_personal", { action: "forget", text });
+      // A write that fails changes nothing, so it backs up nothing, even over the bot's newer write
+      await memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Last fact" });
+      await memoryTool(threadId, "proj_personal", { action: "forget", text: "Last" }).catch(() => {});
+      done = true;
+      return { matched: true as const, target: { kind: "status" as const, status: "idle" as const }, threadId, status: "idle" as const };
+    });
+    await host.harness.behavior.callRpc("dream_config_set", { enabled: false, providerId: "pi", model: "test", intervalMinutes: 60 });
+
+    await memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Old entry" });
+    await memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Older entry" });
+    await memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Devin MCP list_wiki_repos fails from Chief of Staff" });
+    await memoryTool("thr_alpha_1", alpha.id, { action: "append", text: "x".repeat(9700) });
+    await memoryTool("thr_alpha_1", alpha.id, { action: "append", text: "- Restart the queue\n  only if it hangs" });
+    const original = await memoryOf();
+    release();
+    await vi.waitFor(() => expect(done).toBe(true));
+    // The condensed body with only the bot's last write on top, nothing invented
+    expect((await memoryOf()).replace(/- Last fact.*\n/, "")).toBe(condensed);
+
+    expect(refused).toHaveLength(3);
+    // It names the refused blocks without repeating the whole large paragraph
+    expect(refused[1].length).toBeLessThan(1000);
+    expect(refused[2]).toContain("returns 4 repos");
+    // Each memory a compaction write overwrote that the agent had not written is kept on disk: the one it
+    // started from (what it forgot included) and each one with a bot's write
+    const backupDir = join(rootDir, "compaction-backups", alphaBotId);
+    const backups = readdirSync(backupDir).map((file) => readFileSync(join(backupDir, file), "utf8"));
+    expect(backups).toHaveLength(3);
+    expect(backups).toContain(original);
+    expect(backups.some((memory) => memory.includes("Written mid-run"))).toBe(true);
+    expect(backups.some((memory) => memory.includes("Late fact") && memory.includes("Later fact"))).toBe(true);
+  });
+
   it("compacts memory near or over the limit through a Dream run, even with Dream Mode off", async () => {
-    const { alpha, beta, personal, threads, outlines, host, spawnMock, sendMock, waitMock } = await setup();
+    const { alpha, beta, personal, threads, outlines, host, spawnMock, sendMock, waitMock, rootDir } = await setup();
     threads.set("thr_alpha_1", makeThreadResponse({ id: "thr_alpha_1", projectId: alpha.id, status: "idle", updatedAt: Date.now() }));
     outlines.set("thr_alpha_1", { maxSeq: 2, items: [{ id: "m1", role: "user", preview: "conversation-preview", attachmentSummary: null }] });
     threads.set("thr_beta_1", makeThreadResponse({ id: "thr_beta_1", projectId: beta.id }));
     const memoryTool = (threadId: string, projectId: string, input: Record<string, unknown>) =>
       host.harness.behavior.callAgentTool("update_memory_state", input, { threadId, projectId });
-    const compacted = "## Facts\n- Compacted\n\n## Lessons\n\n## Preferences\n";
+    // Dropping every entry condenses without adding anything
+    const compacted = "## Facts\n\n## Lessons\n\n## Preferences\n";
+    let keptLine = "";
     // The Dream agent condenses memory while the run waits for it
     let concurrentWrite: (() => Promise<unknown>) | null = null;
     waitMock.mockImplementation(async ({ threadId }: { threadId: string }) => {
@@ -440,8 +521,10 @@ describe("bb-project-bots server", () => {
         await memoryTool(threadId, "proj_personal", { action: "forget", text: "Stale entry" });
         const rejected = await memoryTool(threadId, "proj_personal", { action: "replace", text: compacted }).then(() => false, () => true);
         if (rejected) {
-          await memoryTool(threadId, "proj_personal", { action: "read" });
-          await memoryTool(threadId, "proj_personal", { action: "replace", text: `${compacted}- Written during the run\n` });
+          const { memory } = JSON.parse(String(await memoryTool(threadId, "proj_personal", { action: "read" }))) as { memory: string };
+          // The bot's entry is kept as written, tag included
+          keptLine = memory.split("\n").find((line) => line.includes("Written during the run"))!;
+          await memoryTool(threadId, "proj_personal", { action: "replace", text: `## Facts\n${keptLine}\n\n## Lessons\n\n## Preferences\n` });
         }
       } else {
         await memoryTool(threadId, "proj_personal", { action: "replace", text: compacted });
@@ -479,9 +562,13 @@ describe("bb-project-bots server", () => {
     await host.harness.behavior.callRpc("dream_config_set", { enabled: false, providerId: "pi", model: "test", intervalMinutes: 60 });
     concurrentWrite = () => memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Written during the run" });
     await memoryTool("thr_alpha_1", alpha.id, { action: "append", text: "y" });
-    await vi.waitFor(async () => expect(await memoryOf("thr_alpha_1", alpha.id)).toContain("- Compacted"));
-    expect(await memoryOf("thr_alpha_1", alpha.id)).toBe(`${compacted}- Written during the run\n`);
+    await vi.waitFor(async () => expect(await memoryOf("thr_alpha_1", alpha.id)).toMatch(/^## Facts\n- Written during the run/));
+    expect(await memoryOf("thr_alpha_1", alpha.id)).toBe(`## Facts\n${keptLine}\n\n## Lessons\n\n## Preferences\n`);
     expect(dreamRuns()).toBe(1);
+    // What the bot wrote during the run is backed up along with what the agent forgot
+    const backupDir = join(rootDir, "compaction-backups", `projbot_${projectBotHash("/work/alpha")}`);
+    const backups = readdirSync(backupDir).map((file) => readFileSync(join(backupDir, file), "utf8"));
+    expect(backups.some((memory) => memory.includes("Written during the run") && memory.includes("Stale entry"))).toBe(true);
     // The replace after the rejected one counts, so the run succeeds
     // Compaction only condenses: no conversation goes to the Dream agent
     expect(lastPrompt()).not.toContain("conversation-preview");
@@ -1091,8 +1178,13 @@ describe("bb-project-bots server", () => {
     await host.harness.behavior.callAgentTool("message", { to: alphaBotId, text: "Ship v3." }, { threadId: chiefThread.id, projectId: personal.id });
     const assignments = () => (JSON.parse(readFileSync(join(rootDir, ".state.json"), "utf8")) as { assignedBy: object }).assignedBy;
     expect(assignments()).toEqual({ thr_main: chiefThread.id });
+    // and its compaction backups
+    const backups = join(rootDir, "compaction-backups", chief.id);
+    mkdirSync(backups, { recursive: true });
+    writeFileSync(join(backups, "memory.md"), "## Facts\n");
     await host.harness.behavior.callRpc("bot_delete_unaffiliated", { botId: chief.id });
     expect(assignments()).toEqual({});
+    expect(existsSync(backups)).toBe(false);
   });
 
   it("dismiss_message lets an agent dismiss only Inbox questions its own thread asked", async () => {

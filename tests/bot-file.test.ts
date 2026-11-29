@@ -9,7 +9,9 @@ import {
   serializeBotMarkdown,
   type BotFrontmatter,
 } from "../lib/bot-file";
-import { analyzeMemoryDecay } from "../lib/memory-decay";
+import { analyzeMemoryDecay, untracedMemoryBlocks } from "../lib/memory-decay";
+import { buildDreamPrompt } from "../lib/dream-runner";
+import type { BotRecord } from "../lib/bot-store";
 
 describe("bot-file frontmatter and memory operations", () => {
   it("hashes project paths to 6 hex chars deterministically", () => {
@@ -146,5 +148,113 @@ describe("memory-decay", () => {
     expect(report.counts["prune-candidate"]).toBe(1);
     expect(report.counts.untagged).toBe(1);
     expect(report.staleCount).toBe(3);
+  });
+});
+
+const original = [
+  "# Memory",
+  "## Facts",
+  "- Devin MCP list_wiki_repos fails from Chief of Staff [2026-11-29 | high]",
+  "- Deploy needs a reload [2026-11-28 | medium]",
+  "- Restart the queue",
+  "  only if it hangs [2026-11-29 | high]",
+  "- Restart the worker",
+  "only if it hangs [2026-11-29 | high]",
+  "- Cache works [2026-11-29 | high]",
+  "  - except on Windows",
+  "- Retry the job",
+  "",
+  "  unless it is paid [2026-11-29 | high]",
+  "````sh",
+  "## not a heading",
+  "```",
+  "````",
+  "~~~",
+  "## not one either",
+  "~~~",
+  "```inline``` is not a fence",
+  "```",
+  "code",
+  "```",
+  "Note right after a fence [2026-11-29 | high]",
+  "- Short entry [2026-11-29 | high]",
+  "- Run the migration",
+  "  ```",
+  "  npm run migrate",
+  "  ```",
+  "  only on staging [2026-11-29 | high]",
+  "### Prod",
+  "- DB is read-only [2026-11-29 | high]",
+  "### Staging",
+  "- DB is writable [2026-11-29 | high]",
+  "",
+  "Untagged note about the sandbox",
+  "",
+  "## Lessons",
+  "A paragraph right under its heading",
+  "## Preferences",
+].join("\n");
+const body = (...lines: string[]) => lines.join("\n");
+
+describe("untracedMemoryBlocks", () => {
+  it("accepts dropping whole entries and a code block, keeping the rest as written", () => {
+    expect(untracedMemoryBlocks(original, original)).toEqual([]);
+    const condensed = body(
+      "# Memory",
+      "## Facts",
+      "- Deploy needs a reload [2026-11-28 | medium]",
+      "- Restart the queue",
+      "  only if it hangs [2026-11-29 | high]",
+      // The code block before it dropped, the note after it kept; the blank line keeps it out of the item above
+      "",
+      "Note right after a fence [2026-11-29 | high]",
+      "### Staging",
+      "- DB is writable [2026-11-29 | high]",
+      "## Lessons",
+      "## Preferences",
+    );
+    expect(untracedMemoryBlocks(original, condensed)).toEqual([]);
+  });
+
+  it("reads a fence that never closes as a plain line, so the headings after it stay headings", () => {
+    const memory = body("## Facts", "- Run", "  ```", "  npm x", "- Keep me", "", "## Lessons", "- L1", "", "## Preferences", "- P1");
+    expect(untracedMemoryBlocks(memory, body("## Facts", "- Keep me", "", "## Lessons", "", "## Preferences", "- P1"))).toEqual([]);
+  });
+
+  it("quotes the memory in the Dream prompt with a fence no code block inside it can close", () => {
+    const memory = body("## Facts", "````", "```", "x", "````", "- After the fence [2026-11-29 | high]");
+    const prompt = buildDreamPrompt({ id: "b", name: "B", memory } as BotRecord, [], Date.now(), 6000);
+    expect(prompt).toContain(`\`\`\`\`\`markdown\n${memory}\n\`\`\`\`\``);
+  });
+
+  it("rejects anything but a kept original entry in its place", () => {
+    const facts = (...lines: string[]) => body("# Memory", "## Facts", ...lines, "## Lessons", "## Preferences");
+    const cases: Array<[string, string, string]> = [
+      ["new entry", facts("- Devin MCP works from Chief of Staff [2026-11-29 | high]"), "- Devin MCP works from Chief of Staff [2026-11-29 | high]"],
+      ["shortened entry", facts("- Devin MCP list_wiki_repos fails [2026-11-29 | high]"), "- Devin MCP list_wiki_repos fails [2026-11-29 | high]"],
+      ["re-tagged entry", facts("- Deploy needs a reload [2026-11-28 | high]"), "- Deploy needs a reload [2026-11-28 | high]"],
+      ["indented condition dropped", facts("- Restart the queue"), "- Restart the queue"],
+      ["unindented condition dropped", facts("- Restart the worker"), "- Restart the worker"],
+      [
+        "condition after a code block in the entry dropped",
+        facts("- Run the migration", "  ```", "  npm run migrate", "  ```"),
+        "- Run the migration\n  ```\n  npm run migrate\n  ```",
+      ],
+      ["exception sub-item dropped", facts("- Cache works [2026-11-29 | high]"), "- Cache works [2026-11-29 | high]"],
+      ["condition after a blank line dropped", facts("- Retry the job"), "- Retry the job"],
+      ["line of a tilde fence made a heading", facts("## not one either"), "## not one either"],
+      [
+        "entries reordered",
+        facts("- Deploy needs a reload [2026-11-28 | medium]", "- Devin MCP list_wiki_repos fails from Chief of Staff [2026-11-29 | high]"),
+        "- Devin MCP list_wiki_repos fails from Chief of Staff [2026-11-29 | high]",
+      ],
+      ["moved to another subsection", facts("### Prod", "### Staging", "- DB is read-only [2026-11-29 | high]"), "- DB is read-only [2026-11-29 | high]"],
+      ["subsection heading dropped, its entry kept", facts("- DB is read-only [2026-11-29 | high]"), "- DB is read-only [2026-11-29 | high]"],
+      ["moved to another section", body("# Memory", "## Facts", "## Lessons", "- Deploy needs a reload [2026-11-28 | medium]", "## Preferences"), "- Deploy needs a reload [2026-11-28 | medium]"],
+      ["fenced line made a heading", facts("## not a heading"), "## not a heading"],
+    ];
+    for (const [name, condensed, rejected] of cases) expect(untracedMemoryBlocks(original, condensed), name).toEqual([rejected]);
+    // Dropping the title moves every section under it
+    expect(untracedMemoryBlocks(original, body("## Facts", "## Lessons", "## Preferences"))).toEqual(["## Facts", "## Lessons", "## Preferences"]);
   });
 });

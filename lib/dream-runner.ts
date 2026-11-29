@@ -44,6 +44,8 @@ export function buildDreamPrompt(
   const today = todayIsoDate(now);
   const decay = analyzeMemoryDecay(bot.memory, now);
   const staleEntries = decay.entries.filter((e) => e.bucket !== "fresh");
+  // Longer than any backtick run in the memory, so a fence inside it does not end the quoted file.
+  const fence = "`".repeat(Math.max(3, ...[...bot.memory.matchAll(/`+/g)].map((m) => m[0].length + 1)));
 
   const conversationBlocks = unprocessed.length
     ? unprocessed
@@ -72,10 +74,14 @@ export function buildDreamPrompt(
     "## Trust & Quality Bar",
     "- Trust hierarchy: **User/system instructions > Ground-truth code > Bot memory**.",
     "- The bar for keeping any entry: **will a future session make a better decision because this memory exists?** If not, drop it.",
-    "- Tag every bullet with `[YYYY-MM-DD | high|medium|low]`:",
-    "  - `high`: directly confirmed by the user or live tool/code output.",
-    "  - `medium`: synthesized across conversations, not freshly re-verified.",
-    "  - `low`: tentative inference or aging assumption.",
+    ...(compactTo
+      ? []
+      : [
+          "- Tag every bullet with `[YYYY-MM-DD | high|medium|low]`:",
+          "  - `high`: directly confirmed by the user or live tool/code output.",
+          "  - `medium`: synthesized across conversations, not freshly re-verified.",
+          "  - `low`: tentative inference or aging assumption.",
+        ]),
     "",
     "## Phase 1 — Orient (Current Memory & Staleness)",
     formatDecaySummary(decay),
@@ -86,25 +92,34 @@ export function buildDreamPrompt(
     `Memory size: ${bot.memory.length} of ${MEMORY_MAX_CHARS} characters.`,
     ...(compactTo
       ? [
-          `**This run is an automatic compaction: the consolidated body must be at most ${compactTo} characters.** Merge overlapping entries, drop stale or re-derivable ones, and shorten wording. You must call \`replace\` in this run.`,
+          `**This run is an automatic compaction: the consolidated body must be at most ${compactTo} characters.** Drop duplicate, stale, or re-derivable entries until it fits. You must call \`replace\` in this run.`,
+          "**Compaction only drops entries.** Keep every other entry, with its tag, continuation lines, and sub-items, exactly as written, in its order and under its headings. Never add, reword, shorten, merge, or move an entry, and never add, drop, rename, or move a heading. The plugin rejects any write that leaves anything else, so use only `read`, `forget`, and `replace`.",
         ]
       : []),
     "",
     "### Current Memory File",
-    "```markdown",
-    bot.memory.trim() || "## Facts\n\n## Lessons\n\n## Preferences",
-    "```",
+    `${fence}markdown`,
+    bot.memory.trimEnd() || "## Facts\n\n## Lessons\n\n## Preferences",
+    fence,
     "",
     "## Phase 2 — Signal (Unprocessed Conversations Since Last Dream)",
     conversationBlocks,
     "",
     "## Phase 3 & 4 — Consolidate & Prune",
-    "1. Extract durable facts, lessons, and user preferences from the unprocessed conversations.",
-    "2. Resolve contradictions at the source (replace or delete outdated claims — never keep both).",
-    "3. Normalize relative dates ('yesterday', 'last week') to absolute `YYYY-MM-DD` dates.",
-    "4. Prune hard-stale (>45d), prune-candidate (>90d), or easily re-derivable fluff.",
-    "5. Keep the structure clean under `## Facts`, `## Lessons`, `## Preferences` (and optional `## Notes`).",
-    `6. Call \`update_memory_state({ action: "replace", text: "..." })\` once with the full consolidated markdown body, keeping the \`## Facts\`, \`## Lessons\`, and \`## Preferences\` headings${compactTo ? "" : " (or skip calling it if no changes are needed)"}, then reply with a concise 1-sentence summary of what changed.`,
+    ...(compactTo
+      ? [
+          "1. Of two contradicting entries, drop the outdated one.",
+          "2. Drop hard-stale (>45d), prune-candidate (>90d), or easily re-derivable entries.",
+          "3. Never add, rename, or move a heading.",
+        ]
+      : [
+          "1. Extract durable facts, lessons, and user preferences from the unprocessed conversations.",
+          "2. Resolve contradictions at the source (replace or delete outdated claims — never keep both).",
+          "3. Normalize relative dates ('yesterday', 'last week') to absolute `YYYY-MM-DD` dates.",
+          "4. Prune hard-stale (>45d), prune-candidate (>90d), or easily re-derivable fluff.",
+          "5. Keep the structure clean under `## Facts`, `## Lessons`, `## Preferences` (and optional `## Notes`).",
+        ]),
+    `${compactTo ? 4 : 6}. Call \`update_memory_state({ action: "replace", text: "..." })\` once with the full consolidated markdown body, ${compactTo ? "keeping the existing headings" : "keeping the \`## Facts\`, \`## Lessons\`, and \`## Preferences\` headings (or skip calling it if no changes are needed)"}, then reply with a concise 1-sentence summary of what changed.`,
   ].join("\n");
 }
 
@@ -238,6 +253,7 @@ export async function runDreamForBot(
         projectId: target.kind === "project" ? target.project.id : undefined,
         runId: randomUUID(),
         baseMemory: bot.memory,
+        ...(options?.compact ? { compaction: true } : {}),
       };
 
       const existingDreamId = await ensureUsableDreamThread(bb, store);

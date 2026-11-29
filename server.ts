@@ -18,7 +18,8 @@ import { buildBotInstructions, MEMORY_TOOL_GUIDANCE } from "./lib/bot-instructio
 import { createBotStore, type BotRecord, type ProjectSummary } from "./lib/bot-store";
 import { HOUR_MS } from "./lib/completion";
 import { COMPACT_TRIGGER_CHARS, DREAM_MARKER, createCompactionRequester, runDreamForBot, runDreamSweep } from "./lib/dream-runner";
-import { MEMORY_MAX_CHARS, MemoryLimitError } from "./lib/bot-file";
+import { MEMORY_MAX_CHARS, MemoryLimitError, applyMemoryOperation } from "./lib/bot-file";
+import { untracedMemoryBlocks } from "./lib/memory-decay";
 import { createInboxService } from "./lib/inbox-server";
 import { runLifecycleSweep } from "./lib/lifecycle-sweep";
 import {
@@ -392,7 +393,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         if (!target) throw new Error("This conversation does not belong to a project bot or unaffiliated bot.");
         return serial(target.bot.id, async () => {
           // Re-read inside the lock: the run may have ended, or a call queued before this one moved its base.
-          const session = dreamSession ? store.getDreamSession(ctx.threadId) : null;
+          let session = dreamSession ? store.getDreamSession(ctx.threadId) : null;
           if (dreamSession && session?.runId !== dreamSession.runId) {
             throw new Error("This Dream run has ended; its memory changes are no longer accepted.");
           }
@@ -414,12 +415,44 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
               'Memory changed since this Dream run started. Call update_memory_state with action "read", fold the new entries into your condensed body, then replace again.',
             );
           }
+          // A checked compaction write saves the body it was checked by.
+          let write = op;
+          let checkedSummary: string | null = null;
+          if (session?.compaction) {
+            // Every write is checked by the body it leaves: an added entry traces to nothing, and a forget cannot
+            // reattach what it leaves behind.
+            let next: string | null = null;
+            if (op.action !== "read") {
+              try {
+                const preview = applyMemoryOperation(before, op);
+                next = preview.changed ? preview.body : null;
+                checkedSummary = preview.summary;
+              } catch {
+                // The write below fails the same way.
+              }
+            }
+            if (next !== null) {
+              const untraced = untracedMemoryBlocks(before, next);
+              if (untraced.length > 0) {
+                throw new Error(
+                  `This write was not saved: a compaction may only drop whole entries, keeping every other one word for word, in its order and under its headings. These are not entries of the current memory kept as they were:\n${untraced.slice(0, 10).map((block) => (block.length > 200 ? `${block.slice(0, 200)}…` : block)).join("\n")}${op.action === "forget" ? "\nA forget removes only the bullet line; lines that continue it stay and join the entry above. Replace the body instead." : ""}`,
+                );
+              }
+            }
+            // Memory that is not yet recoverable is kept before a compaction write overwrites it.
+            if (next !== null && before !== session.recoverable) {
+              store.backupMemory(target.bot.id, before);
+              session = { ...session, recoverable: before };
+              store.registerDreamSession(ctx.threadId, session);
+            }
+            if (next !== null) write = { ...op, action: "replace", text: next };
+          }
           try {
             result = store.updateBotMemory(
               target.kind === "project"
                 ? { kind: "project", project: target.project }
                 : { kind: "unaffiliated", botId: target.bot.id },
-              op,
+              write,
             );
           } catch (error) {
             // Only memory that is itself near full is compacted, not one oversized write.
@@ -433,6 +466,10 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
             throw error;
           }
           if (result.changed) publish();
+          if (session?.compaction && result.changed) {
+            session = { ...session, recoverable: result.bot.memory };
+            store.registerDreamSession(ctx.threadId, session);
+          }
           // The base moves to what the agent now knows: a read, or a write on top of the base it already had.
           if (session && (op.action === "read" || before === session.baseMemory)) {
             store.registerDreamSession(ctx.threadId, {
@@ -448,7 +485,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
             kind: result.bot.kind,
             filePath: result.bot.filePath,
             changed: result.changed,
-            summary: compaction ? `${result.summary} ${compaction}` : result.summary,
+            summary: compaction ? `${checkedSummary ?? result.summary} ${compaction}` : (checkedSummary ?? result.summary),
             memory: result.bot.memory,
           });
         });
