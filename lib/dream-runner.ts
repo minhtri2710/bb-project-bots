@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { BotRecord, BotStore, ProjectSummary } from "./bot-store";
+import { MEMORY_MAX_CHARS } from "./bot-file";
 import { analyzeMemoryDecay, formatDecaySummary, todayIsoDate } from "./memory-decay";
 import { getPersonalProjectId, listStandardProjects, type ResolvedBotTarget } from "./messaging";
 
@@ -25,10 +26,20 @@ const MAX_THREADS_PER_DREAM = 8;
 const MAX_TURNS_PER_THREAD = 12;
 const MAX_PREVIEW_CHARS = 450;
 
+// Memory at or above the trigger is compacted by a Dream run down to the target, even with Dream Mode off.
+export const COMPACT_TRIGGER_CHARS = Math.floor(MEMORY_MAX_CHARS * 0.8);
+const COMPACT_TARGET_CHARS = Math.floor(MEMORY_MAX_CHARS * 0.6);
+const COMPACT_COOLDOWN_MS = 60 * 60_000;
+// A full replace body can take a slow model minutes, and a timeout retires the Dream thread.
+const DREAM_WAIT_MS = 5 * 60_000;
+// A turn in these states can still call tools; "idle" and "error" have no live turn.
+const LIVE_TURN_STATUSES = new Set(["active", "starting", "stopping", "pending"]);
+
 export function buildDreamPrompt(
   bot: BotRecord,
   unprocessed: UnprocessedConversation[],
   now: number = Date.now(),
+  compactTo?: number,
 ): string {
   const today = todayIsoDate(now);
   const decay = analyzeMemoryDecay(bot.memory, now);
@@ -72,6 +83,13 @@ export function buildDreamPrompt(
     "### Flagged / Aging Entries",
     staleBlock,
     "",
+    `Memory size: ${bot.memory.length} of ${MEMORY_MAX_CHARS} characters.`,
+    ...(compactTo
+      ? [
+          `**This run is an automatic compaction: the consolidated body must be at most ${compactTo} characters.** Merge overlapping entries, drop stale or re-derivable ones, and shorten wording. You must call \`replace\` in this run.`,
+        ]
+      : []),
+    "",
     "### Current Memory File",
     "```markdown",
     bot.memory.trim() || "## Facts\n\n## Lessons\n\n## Preferences",
@@ -86,7 +104,7 @@ export function buildDreamPrompt(
     "3. Normalize relative dates ('yesterday', 'last week') to absolute `YYYY-MM-DD` dates.",
     "4. Prune hard-stale (>45d), prune-candidate (>90d), or easily re-derivable fluff.",
     "5. Keep the structure clean under `## Facts`, `## Lessons`, `## Preferences` (and optional `## Notes`).",
-    "6. Call `update_memory_state({ action: \"replace\", text: \"...\" })` once with the full consolidated markdown body, keeping the `## Facts`, `## Lessons`, and `## Preferences` headings (or skip calling it if no changes are needed), then reply with a concise 1-sentence summary of what changed.",
+    `6. Call \`update_memory_state({ action: "replace", text: "..." })\` once with the full consolidated markdown body, keeping the \`## Facts\`, \`## Lessons\`, and \`## Preferences\` headings${compactTo ? "" : " (or skip calling it if no changes are needed)"}, then reply with a concise 1-sentence summary of what changed.`,
   ].join("\n");
 }
 
@@ -150,7 +168,15 @@ async function ensureUsableDreamThread(bb: BbPluginApi, store: BotStore): Promis
   if (!existingId) return null;
   const thread = await bb.sdk.threads.get({ threadId: existingId }).catch(() => null);
   if (!thread || thread.archivedAt !== null || thread.deletedAt !== null) {
-    store.setDreamThreadId(null);
+    // Also drops its binding, so the old Dream thread no longer resolves to the coordinator it was shown under.
+    store.forgetState({ threadIds: [existingId] });
+    return null;
+  }
+  if (LIVE_TURN_STATUSES.has(thread.status)) {
+    // A turn already running there (a late Dream turn, or the user typing) would write under this run's session.
+    await bb.sdk.threads.stop({ threadId: existingId }).catch(() => {});
+    store.retireDreamThread(existingId);
+    await bb.sdk.threads.archive({ threadId: existingId }).catch(() => {});
     return null;
   }
   return existingId;
@@ -178,7 +204,7 @@ export async function runDreamForBot(
   store: BotStore,
   target: ResolvedBotTarget,
   publish: () => void,
-  options?: { force?: boolean },
+  options?: { force?: boolean; compact?: boolean },
 ): Promise<DreamRunResult> {
   const execute = async (): Promise<DreamRunResult> => {
     const config = store.getDreamConfig();
@@ -195,13 +221,18 @@ export async function runDreamForBot(
     let dreamThreadId: string | null = null;
     try {
       const bot =
-        target.kind === "project" ? store.ensureProjectBot(target.project).bot : target.bot;
+        target.kind === "project" ? store.ensureProjectBot(target.project).bot : store.readUnaffiliatedBot(target.bot.id);
+      if (!bot) throw new Error(`Bot ${target.bot.id} no longer exists.`);
+      if (options?.compact && bot.memory.length < COMPACT_TRIGGER_CHARS) {
+        return { botId: bot.id, botName: bot.name, status: "skipped", processedConversations: 0, summary: "Memory is no longer near its limit." };
+      }
       const dreamState = store.getDreamState(bot.id);
       const periodStart = options?.force
         ? null
         : dreamState.lastDreamAt ?? Date.now() - config.intervalMinutes * 60_000;
-      const unprocessed = await collectUnprocessed(bb, store, target, periodStart);
-      if (unprocessed.length === 0 && !options?.force) {
+      // Compaction only condenses, so it reads no conversations, which matters while Dream Mode is off.
+      const unprocessed = options?.compact ? [] : await collectUnprocessed(bb, store, target, periodStart);
+      if (unprocessed.length === 0 && !options?.force && !options?.compact) {
         return {
           botId: bot.id,
           botName: bot.name,
@@ -211,11 +242,13 @@ export async function runDreamForBot(
         };
       }
 
-      const prompt = buildDreamPrompt(bot, unprocessed);
+      const prompt = buildDreamPrompt(bot, unprocessed, Date.now(), options?.compact ? COMPACT_TARGET_CHARS : undefined);
       const dreamTarget = {
         botId: bot.id,
         kind: target.kind,
         projectId: target.kind === "project" ? target.project.id : undefined,
+        runId: randomUUID(),
+        baseMemory: bot.memory,
       };
 
       const existingDreamId = await ensureUsableDreamThread(bb, store);
@@ -256,26 +289,56 @@ export async function runDreamForBot(
         if (topBotId) {
           store.bindThread(dreamThreadId, topBotId);
         }
-        store.registerDreamSession(dreamThreadId, dreamTarget);
+        // thread start may have registered the session already, and the agent may have moved its base since.
+        if (!store.getDreamSession(dreamThreadId)) store.registerDreamSession(dreamThreadId, dreamTarget);
         store.consumeDreamStart(dreamToken);
         await bb.sdk.threads.update({ threadId: dreamThreadId, title: "🌙 Dream Mode" }).catch(() => {});
       }
 
-      await bb.sdk.threads.wait({ threadId: dreamThreadId, status: "idle", timeoutMs: 120_000 });
+      try {
+        await bb.sdk.threads.wait({ threadId: dreamThreadId, status: "idle", timeoutMs: DREAM_WAIT_MS });
+      } catch (error) {
+        // A turn still running after the wait could write under the next run's session, so this thread stops serving Dream runs:
+        // stop it, drop its binding and Dream role so late calls belong to no bot, and let the next run spawn a fresh one.
+        const abandoned = dreamThreadId;
+        const status = (await bb.sdk.threads.get({ threadId: abandoned }).catch(() => null))?.status;
+        // An unknown status counts as live, so the thread is retired rather than reused.
+        if (status === undefined || LIVE_TURN_STATUSES.has(status)) {
+          await bb.sdk.threads.stop({ threadId: abandoned }).catch(() => {});
+          store.retireDreamThread(abandoned);
+          await bb.sdk.threads.archive({ threadId: abandoned }).catch(() => {});
+        }
+        throw error;
+      }
+
+      const ended = store.getDreamSession(dreamThreadId);
+      if (ended?.staleReplace) {
+        throw new Error("The Dream replace was rejected because memory changed during the run; nothing was consolidated.");
+      }
+      if (options?.compact) {
+        const after = target.kind === "project" ? store.readProjectBot(target.project).memory : store.readUnaffiliatedBot(bot.id)?.memory;
+        if (after === undefined) throw new Error(`Bot ${bot.id} no longer exists.`);
+        const size = ended?.ownWriteChars ?? after.length;
+        if (size >= COMPACT_TRIGGER_CHARS) {
+          throw new Error(`Compaction left memory at ${size} of ${MEMORY_MAX_CHARS} characters.`);
+        }
+      }
 
       const seqUpdates: Record<string, number> = {};
       for (const c of unprocessed) seqUpdates[c.threadId] = c.maxSeq;
-      const summary =
-        unprocessed.length > 0
+      const summary = options?.compact
+        ? "Compacted memory."
+        : unprocessed.length > 0
           ? `Processed ${unprocessed.length} conversation${unprocessed.length === 1 ? "" : "s"}.`
           : "Pruned stale memory.";
 
-      store.updateDreamState(bot.id, {
-        lastDreamAt: Date.now(),
-        lastDreamSummary: summary,
-        lastDreamError: null,
-        processedThreadSeq: seqUpdates,
-      });
+      // A compaction reads no conversations, so it leaves the regular Dream period alone.
+      store.updateDreamState(
+        bot.id,
+        options?.compact
+          ? { lastDreamError: null }
+          : { lastDreamAt: Date.now(), lastDreamSummary: summary, lastDreamError: null, processedThreadSeq: seqUpdates },
+      );
       publish();
 
       return {
@@ -287,7 +350,10 @@ export async function runDreamForBot(
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      store.updateDreamState(target.bot.id, { lastDreamError: message });
+      // A deleted bot's Dream state was dropped with it and stays dropped.
+      if (target.kind === "project" || store.readUnaffiliatedBot(target.bot.id)) {
+        store.updateDreamState(target.bot.id, { lastDreamError: message });
+      }
       publish();
       return {
         botId: target.bot.id,
@@ -306,6 +372,39 @@ export async function runDreamForBot(
   const run = dreamRunChain.catch(() => {}).then(execute);
   dreamRunChain = run;
   return run;
+}
+
+// Returns a function that queues a compaction Dream run for a bot whose memory is near or over the limit, at most once per cooldown, and returns a note for the caller.
+export function createCompactionRequester(bb: BbPluginApi, store: BotStore, publish: () => void) {
+  // shortcut: in-memory, so a plugin restart allows one extra compaction inside the cooldown; persist it if restarts get frequent.
+  const lastCompactionAt = new Map<string, number>();
+  const inFlight = new Set<string>();
+  // pending: a compaction is queued or running, so the agent must not condense memory itself.
+  return (target: ResolvedBotTarget): { pending: boolean; note: string } => {
+    const config = store.getDreamConfig();
+    if (!config.providerId || !config.model) {
+      return { pending: false, note: "Automatic memory compaction needs a Dream provider and model in Dream Settings; condense memory yourself." };
+    }
+    if (inFlight.has(target.bot.id)) {
+      return { pending: true, note: "An automatic memory compaction is in progress; do not condense memory yourself meanwhile." };
+    }
+    const now = Date.now();
+    const last = lastCompactionAt.get(target.bot.id);
+    if (last !== undefined && now - last < COMPACT_COOLDOWN_MS) {
+      return { pending: false, note: "An automatic memory compaction already ran within the last hour; condense memory yourself if needed." };
+    }
+    lastCompactionAt.set(target.bot.id, now);
+    inFlight.add(target.bot.id);
+    runDreamForBot(bb, store, target, publish, { compact: true })
+      .then((result) => {
+        // A skipped run did no work, so it does not spend the cooldown.
+        if (result.status === "skipped") lastCompactionAt.delete(target.bot.id);
+        if (result.status === "error") bb.log.warn(`Memory compaction for ${result.botName} failed: ${result.summary}`);
+      })
+      .catch((error) => bb.log.warn(`Memory compaction for ${target.bot.name} failed: ${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => inFlight.delete(target.bot.id));
+    return { pending: true, note: "An automatic memory compaction Dream run was queued; do not condense memory yourself meanwhile." };
+  };
 }
 
 export async function runDreamSweep(

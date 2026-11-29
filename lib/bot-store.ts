@@ -103,6 +103,14 @@ export type DreamSessionTarget = {
   botId: string;
   kind: BotKind;
   projectId?: string;
+  // One Dream run; a call that resolved its session before the lock and finds another run's session inside it is rejected.
+  runId: string;
+  // The memory the Dream agent last saw; its replace is rejected if memory has changed since.
+  baseMemory: string;
+  // Set while the agent's last replace was rejected as stale, so the run does not count as consolidated.
+  staleReplace?: boolean;
+  // Size of memory after the agent's own last write; later bot writes do not count against the run.
+  ownWriteChars?: number;
 };
 
 type PendingStart = {
@@ -162,6 +170,9 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
   const pendingStarts = new Map<string, PendingStart>();
   const pendingDreams = new Map<string, DreamSessionTarget & { createdAt: number }>();
   const dreamSessions = new Map<string, DreamSessionTarget>();
+  // Dream threads whose turn outlived its run; they stay Dream threads with no session, so their calls are refused.
+  // shortcut: in-memory, which is enough because a restart ends the turns it guards against.
+  const retiredDreamThreads = new Set<string>();
   let stagedCompose: { botId: string; projectId: string; expiresAt: number } | null = null;
 
   function ensureDirs(): void {
@@ -674,7 +685,16 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     return loadState().dreamThreadId;
   }
 
-  function setDreamThreadId(threadId: string | null): void {
+  function retireDreamThread(threadId: string): void {
+    forgetState({ threadIds: [threadId] });
+    retiredDreamThreads.add(threadId);
+  }
+
+  function isDreamThread(threadId: string): boolean {
+    return threadId === getDreamThreadId() || retiredDreamThreads.has(threadId);
+  }
+
+  function setDreamThreadId(threadId: string): void {
     const state = loadState();
     if (state.dreamThreadId === threadId) return;
     state.dreamThreadId = threadId;
@@ -933,6 +953,8 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     getDreamConfig,
     setDreamConfig,
     getDreamThreadId,
+    retireDreamThread,
+    isDreamThread,
     setDreamThreadId,
     getDreamState,
     allDreamStates,

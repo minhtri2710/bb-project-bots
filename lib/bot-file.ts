@@ -33,6 +33,8 @@ export type ParsedBotFile = {
 
 export const MEMORY_MAX_CHARS = 12000;
 
+export class MemoryLimitError extends Error {}
+
 export const DEFAULT_MEMORY_TEMPLATE = [
   "## Facts",
   "",
@@ -342,7 +344,7 @@ export function applyMemoryOperation(currentBody: string, op: MemoryOperation): 
 
   // A change that does not grow the body is allowed even over the limit, so forget can free space.
   if (result.changed && result.body.length > MEMORY_MAX_CHARS && result.body.length > currentBody.replace(/\r\n/g, "\n").length) {
-    throw new Error(
+    throw new MemoryLimitError(
       `Memory exceeds the ${MEMORY_MAX_CHARS}-character limit (${result.body.length} chars). Free space first: remove stale entries with action "forget", or read memory and "replace" it with a condensed body that keeps the Facts, Lessons, and Preferences headings.`,
     );
   }

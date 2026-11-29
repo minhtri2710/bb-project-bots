@@ -5,11 +5,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   createFakePluginHost,
+  makeMessageDispatchHookContext,
   makePluginAgentConfigurationContext,
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
 import { createProjectBotsServer, type BotRecordDto } from "../server";
 import { projectBotHash } from "../lib/bot-file";
+import { COMPACT_TRIGGER_CHARS } from "../lib/dream-runner";
 
 type Project = Awaited<ReturnType<BbPluginApi["sdk"]["projects"]["get"]>>;
 
@@ -412,6 +414,217 @@ describe("bb-project-bots server", () => {
     })) as { status: string; processedConversations: number };
     expect(dream2.status).toBe("skipped");
     expect(dream2.processedConversations).toBe(0);
+  });
+
+  it("compacts memory near or over the limit through a Dream run, even with Dream Mode off", async () => {
+    const { alpha, beta, personal, threads, outlines, host, spawnMock, sendMock, waitMock } = await setup();
+    threads.set("thr_alpha_1", makeThreadResponse({ id: "thr_alpha_1", projectId: alpha.id, status: "idle", updatedAt: Date.now() }));
+    outlines.set("thr_alpha_1", { maxSeq: 2, items: [{ id: "m1", role: "user", preview: "conversation-preview", attachmentSummary: null }] });
+    threads.set("thr_beta_1", makeThreadResponse({ id: "thr_beta_1", projectId: beta.id }));
+    const memoryTool = (threadId: string, projectId: string, input: Record<string, unknown>) =>
+      host.harness.behavior.callAgentTool("update_memory_state", input, { threadId, projectId });
+    const compacted = "## Facts\n- Compacted\n\n## Lessons\n\n## Preferences\n";
+    // The Dream agent condenses memory while the run waits for it
+    let concurrentWrite: (() => Promise<unknown>) | null = null;
+    waitMock.mockImplementation(async ({ threadId }: { threadId: string }) => {
+      if (concurrentWrite) {
+        // The bot writes during the run; a replace from the stale prompt is rejected, so the agent reads and folds it in
+        await concurrentWrite();
+        // A write of the agent's own on top of the bot's does not make its stale body current
+        await memoryTool(threadId, "proj_personal", { action: "forget", text: "Stale entry" });
+        const rejected = await memoryTool(threadId, "proj_personal", { action: "replace", text: compacted }).then(() => false, () => true);
+        if (rejected) {
+          await memoryTool(threadId, "proj_personal", { action: "read" });
+          await memoryTool(threadId, "proj_personal", { action: "replace", text: `${compacted}- Written during the run\n` });
+        }
+      } else {
+        await memoryTool(threadId, "proj_personal", { action: "replace", text: compacted });
+      }
+      return { matched: true as const, target: { kind: "status" as const, status: "idle" as const }, threadId, status: "idle" as const };
+    });
+    const memoryOf = async (threadId: string, projectId: string) =>
+      (JSON.parse(String(await memoryTool(threadId, projectId, { action: "read" }))) as { memory: string }).memory;
+    // The Dream thread is bound under the top coordinator, so a late Dream write must not land in its memory
+    const chief = (await host.harness.behavior.callRpc("bot_create_unaffiliated", {
+      name: "Chief",
+      role: "Coordinator",
+      avatar: { color: "#6d5efc", shape: "blob", expression: "curious", motion: "calm" },
+    })) as BotRecordDto;
+    await host.harness.behavior.callRpc("stage_compose_start", { botId: chief.id });
+    const chiefThread = await host.bb.sdk.threads.spawn({
+      projectId: personal.id,
+      environment: { type: "host", workspace: { type: "personal" } },
+      input: [{ type: "text", text: "Coordinate", mentions: [] }],
+    });
+    await host.harness.behavior.emitThreadEvent("thread.created", { thread: chiefThread });
+    const spawnsBefore = spawnMock.mock.calls.length;
+    const dreamRuns = () => spawnMock.mock.calls.length - spawnsBefore + sendMock.mock.calls.length;
+    const lastPrompt = () => {
+      const calls = [...spawnMock.mock.calls, ...sendMock.mock.calls] as unknown as Array<[{ input: Array<{ text: string }> }]>;
+      return calls.at(-1)![0].input[0]!.text;
+    };
+
+    // Without a Dream provider and model nothing runs
+    await memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Stale entry" });
+    await memoryTool("thr_alpha_1", alpha.id, { action: "append", text: "x".repeat(9700) });
+    await memoryTool("thr_beta_1", beta.id, { action: "append", text: "w".repeat(9700) });
+    expect(dreamRuns()).toBe(0);
+
+    await host.harness.behavior.callRpc("dream_config_set", { enabled: false, providerId: "pi", model: "test", intervalMinutes: 60 });
+    concurrentWrite = () => memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Written during the run" });
+    await memoryTool("thr_alpha_1", alpha.id, { action: "append", text: "y" });
+    await vi.waitFor(async () => expect(await memoryOf("thr_alpha_1", alpha.id)).toContain("- Compacted"));
+    expect(await memoryOf("thr_alpha_1", alpha.id)).toBe(`${compacted}- Written during the run\n`);
+    expect(dreamRuns()).toBe(1);
+    // The replace after the rejected one counts, so the run succeeds
+    // Compaction only condenses: no conversation goes to the Dream agent
+    expect(lastPrompt()).not.toContain("conversation-preview");
+    // and leaves the regular Dream period where it was
+    const dreamState = async (botId: string) =>
+      ((await host.harness.behavior.callRpc("sidebar_state", null)) as {
+        dreamStates: Array<{ botId: string; lastDreamAt: number | null; lastDreamError: string | null }>;
+      }).dreamStates.find((d) => d.botId === botId);
+    await vi.waitFor(async () => expect(await dreamState(`projbot_${projectBotHash("/work/alpha")}`)).toMatchObject({ lastDreamAt: null, lastDreamError: null }));
+    // A Dream turn that outlives its run can no longer write
+    const { dreamThreadId } = (await host.harness.behavior.callRpc("sidebar_state", null)) as { dreamThreadId: string };
+    const chiefMemory = await memoryOf(chiefThread.id, personal.id);
+    await expect(memoryTool(dreamThreadId, "proj_personal", { action: "replace", text: compacted })).rejects.toThrow();
+    expect(await memoryOf(chiefThread.id, personal.id)).toBe(chiefMemory);
+    concurrentWrite = null;
+    // Once the user archives that Dream thread, it no longer resolves to Chief either
+    threads.set(dreamThreadId, makeThreadResponse({ id: dreamThreadId, projectId: personal.id, archivedAt: 1 }));
+
+    // Within the cooldown a second near-full write queues nothing
+    await memoryTool("thr_alpha_1", alpha.id, { action: "append", text: "z".repeat(9700) });
+    expect(dreamRuns()).toBe(1);
+
+    // A write rejected as over the limit also queues one
+    await expect(memoryTool("thr_beta_1", beta.id, { action: "append", text: "w".repeat(2400) })).rejects.toThrow();
+    await vi.waitFor(async () => expect(await memoryOf("thr_beta_1", beta.id)).toBe(compacted));
+    expect(dreamRuns()).toBe(2);
+    const { threadBindings } = (await host.harness.behavior.callRpc("sidebar_state", null)) as { threadBindings: Array<{ threadId: string }> };
+    expect(threadBindings.map((b) => b.threadId)).not.toContain(dreamThreadId);
+
+    // A run that leaves memory near full is recorded as a Dream error
+    waitMock.mockImplementation(async ({ threadId }: { threadId: string }) => ({
+      matched: true as const,
+      target: { kind: "status" as const, status: "idle" as const },
+      threadId,
+      status: "idle" as const,
+    }));
+    // One oversized write to small memory compacts nothing
+    const before = dreamRuns();
+    await expect(memoryTool(chiefThread.id, personal.id, { action: "append", text: "u".repeat(11990) })).rejects.toThrow();
+    expect(dreamRuns()).toBe(before);
+    await memoryTool(chiefThread.id, personal.id, { action: "append", text: "v".repeat(9700) });
+    await vi.waitFor(async () => expect((await dreamState(chief.id))?.lastDreamError).toBeTruthy());
+    expect((await memoryOf(chiefThread.id, personal.id)).length).toBeGreaterThanOrEqual(COMPACT_TRIGGER_CHARS);
+    expect(dreamRuns()).toBe(before + 1);
+    // The prompt shows the memory as of the triggering write
+    expect(lastPrompt()).toContain("v".repeat(9700));
+
+    // After the cooldown, a compaction that works clears the earlier error
+    waitMock.mockImplementation(async ({ threadId }: { threadId: string }) => {
+      await memoryTool(threadId, "proj_personal", { action: "replace", text: compacted });
+      return { matched: true as const, target: { kind: "status" as const, status: "idle" as const }, threadId, status: "idle" as const };
+    });
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 2 * 60 * 60_000 });
+    try {
+      await memoryTool(chiefThread.id, personal.id, { action: "append", text: "t" });
+      await vi.waitFor(async () => expect((await dreamState(chief.id))?.lastDreamError).toBeNull());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps conversations unprocessed when the Dream replace was rejected as stale", async () => {
+    const { alpha, threads, outlines, host, waitMock } = await setup();
+    const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;
+    threads.set("thr_alpha_1", makeThreadResponse({ id: "thr_alpha_1", projectId: alpha.id, status: "idle", updatedAt: Date.now() }));
+    outlines.set("thr_alpha_1", { maxSeq: 2, items: [{ id: "m1", role: "user", preview: "Use uv.", attachmentSummary: null }] });
+    await host.harness.behavior.callRpc("dream_config_set", { enabled: true, providerId: "pi", model: "test", intervalMinutes: 60 });
+    const memoryTool = (threadId: string, projectId: string, input: Record<string, unknown>) =>
+      host.harness.behavior.callAgentTool("update_memory_state", input, { threadId, projectId });
+    waitMock.mockImplementationOnce(async ({ threadId }: { threadId: string }) => {
+      await memoryTool("thr_alpha_1", alpha.id, { action: "fact", text: "Written during the run" });
+      // The agent gives up after its replace is rejected
+      await memoryTool(threadId, "proj_personal", { action: "replace", text: "## Facts\n- Use uv\n\n## Lessons\n\n## Preferences\n" }).catch(() => null);
+      return { matched: true as const, target: { kind: "status" as const, status: "idle" as const }, threadId, status: "idle" as const };
+    });
+    const run = async () =>
+      (await host.harness.behavior.callRpc("dream_run_now", { kind: "project", botId: alphaBotId, projectId: alpha.id, force: false })) as {
+        status: string;
+        processedConversations: number;
+      };
+    expect((await run()).status).toBe("error");
+    expect(await run()).toMatchObject({ status: "completed", processedConversations: 1 });
+  });
+
+  it("stops and retires a Dream thread whose turn outlives its wait", async () => {
+    const { alpha, threads, host, waitMock, spawnMock, archiveMock } = await setup();
+    threads.set("thr_alpha_1", makeThreadResponse({ id: "thr_alpha_1", projectId: alpha.id }));
+    const stopMock = vi.fn(async () => ({ ok: true }));
+    host.harness.sdk.stub("threads.stop", stopMock as never);
+    await host.harness.behavior.callRpc("dream_config_set", { enabled: false, providerId: "pi", model: "test", intervalMinutes: 60 });
+    // The wait fails while the Dream turn is still running
+    waitMock.mockImplementationOnce(async ({ threadId }: { threadId: string }) => {
+      threads.set(threadId, makeThreadResponse({ id: threadId, projectId: "proj_personal", status: "active" }));
+      throw new Error("wait timed out");
+    });
+    const runNow = async () =>
+      (await host.harness.behavior.callRpc("dream_run_now", {
+        kind: "project",
+        botId: `projbot_${projectBotHash("/work/alpha")}`,
+        projectId: alpha.id,
+        force: true,
+      })) as { status: string };
+    const result = await runNow();
+    const timedOut = (await spawnMock.mock.results.at(-1)!.value).id;
+    expect(result.status).toBe("error");
+    expect(stopMock).toHaveBeenCalledWith({ threadId: timedOut });
+    expect(archiveMock).toHaveBeenCalledWith({ threadId: timedOut });
+    // Its late calls belong to no bot, it keeps only the refused memory tool, and the next run gets a fresh Dream thread
+    const retiredCfg = await host.harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({ thread: { id: timedOut }, project: { id: "proj_personal", kind: "personal", name: "Personal" } }),
+    );
+    expect(retiredCfg.tools.map((t) => t.name)).toEqual(["update_memory_state"]);
+    await expect(
+      host.harness.behavior.callAgentTool("update_memory_state", { action: "read" }, { threadId: timedOut, projectId: "proj_personal" }),
+    ).rejects.toThrow();
+    const state = (await host.harness.behavior.callRpc("sidebar_state", null)) as { dreamThreadId: string | null; threadBindings: Array<{ threadId: string }> };
+    expect(state.dreamThreadId).toBeNull();
+    expect(state.threadBindings.map((b) => b.threadId)).not.toContain(timedOut);
+
+    // A wait error on an idle thread keeps the Dream thread
+    waitMock.mockRejectedValueOnce(new Error("transient"));
+    expect((await runNow()).status).toBe("error");
+    expect(archiveMock).toHaveBeenCalledTimes(1);
+    const kept = ((await host.harness.behavior.callRpc("sidebar_state", null)) as { dreamThreadId: string | null }).dreamThreadId!;
+    expect(kept).not.toBeNull();
+
+    // A Dream thread whose last turn failed is reused; one that is busy when the next run starts is retired
+    threads.set(kept, makeThreadResponse({ id: kept, projectId: "proj_personal", status: "error" }));
+    await runNow();
+    expect(archiveMock).toHaveBeenCalledTimes(1);
+    threads.set(kept, makeThreadResponse({ id: kept, projectId: "proj_personal", status: "active" }));
+    const spawns = spawnMock.mock.calls.length;
+    await runNow();
+    expect(spawnMock.mock.calls.length).toBe(spawns + 1);
+    expect(archiveMock).toHaveBeenCalledWith({ threadId: kept });
+
+    // A message to an unbound Dream thread never takes the coordinator compose target the user staged
+    const current = ((await host.harness.behavior.callRpc("sidebar_state", null)) as { dreamThreadId: string }).dreamThreadId;
+    const chief = (await host.harness.behavior.callRpc("bot_create_unaffiliated", {
+      name: "Chief",
+      role: "Coordinator",
+      avatar: { color: "#6d5efc", shape: "blob", expression: "curious", motion: "calm" },
+    })) as BotRecordDto;
+    await host.harness.behavior.callRpc("stage_compose_start", { botId: chief.id });
+    await host.harness.registrations.hooks["message.dispatch"]!(
+      makeMessageDispatchHookContext({ thread: { id: current, projectId: "proj_personal" }, input: { blocks: [] } }),
+    );
+    const bindings = ((await host.harness.behavior.callRpc("sidebar_state", null)) as { threadBindings: Array<{ threadId: string }> }).threadBindings;
+    expect(bindings.map((b) => b.threadId)).not.toContain(current);
   });
 
   it("inspect_bot and list_bots expose queued follow-up messages for coordinator context", async () => {

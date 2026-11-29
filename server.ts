@@ -17,7 +17,8 @@ import {
 import { buildBotInstructions, MEMORY_TOOL_GUIDANCE } from "./lib/bot-instructions";
 import { createBotStore, type BotRecord, type ProjectSummary } from "./lib/bot-store";
 import { HOUR_MS } from "./lib/completion";
-import { DREAM_MARKER, runDreamForBot, runDreamSweep } from "./lib/dream-runner";
+import { COMPACT_TRIGGER_CHARS, DREAM_MARKER, createCompactionRequester, runDreamForBot, runDreamSweep } from "./lib/dream-runner";
+import { MEMORY_MAX_CHARS, MemoryLimitError } from "./lib/bot-file";
 import { createInboxService } from "./lib/inbox-server";
 import { runLifecycleSweep } from "./lib/lifecycle-sweep";
 import {
@@ -208,7 +209,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
     // - Standard project threads automatically get their project's file-backed bot
     bb.agents.configure((ctx) => {
       const dreamSession = store.getDreamSession(ctx.thread.id);
-      if (dreamSession || ctx.thread.id === store.getDreamThreadId()) {
+      if (dreamSession || store.isDreamThread(ctx.thread.id)) {
         return {
           tools: ["update_memory_state"],
           skills: [],
@@ -361,6 +362,8 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       },
     });
 
+    const requestCompaction = createCompactionRequester(bb, store, publish);
+
     // 1. update_memory_state: manages the bot's markdown file directly
     bb.agents.registerTool({
       name: "update_memory_state",
@@ -380,30 +383,72 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
             const project = projects.find((p) => p.id === dreamSession.projectId);
             if (project) target = { kind: "project", project, bot: store.ensureProjectBot(project).bot };
           }
+        } else if (store.isDreamThread(ctx.threadId)) {
+          // A Dream turn that outlives its run (wait timeout) must not write into the bot the Dream thread is bound under.
+          throw new Error("This Dream run has ended; its memory changes are no longer accepted.");
         } else {
           target = await resolveThreadBot(bb, store, ctx.threadId, true);
         }
         if (!target) throw new Error("This conversation does not belong to a project bot or unaffiliated bot.");
         return serial(target.bot.id, async () => {
+          // Re-read inside the lock: the run may have ended, or a call queued before this one moved its base.
+          const session = dreamSession ? store.getDreamSession(ctx.threadId) : null;
+          if (dreamSession && session?.runId !== dreamSession.runId) {
+            throw new Error("This Dream run has ended; its memory changes are no longer accepted.");
+          }
           const op = {
             action: input.action,
             text: input.text ?? undefined,
             section: input.section ?? undefined,
             confidence: input.confidence ?? undefined,
           };
-          const result = store.updateBotMemory(
-            target.kind === "project"
-              ? { kind: "project", project: target.project }
-              : { kind: "unaffiliated", botId: target.bot.id },
-            op,
-          );
+          const before =
+            target.kind === "project" ? store.ensureProjectBot(target.project).bot.memory : store.readUnaffiliatedBot(target.bot.id)?.memory;
+          if (before === undefined) throw new Error(`Bot ${target.bot.id} no longer exists.`);
+          // A Dream session's own writes never queue another compaction.
+          const compact = () => (dreamSession ? null : requestCompaction(target));
+          let result: ReturnType<typeof store.updateBotMemory>;
+          if (session && op.action === "replace" && before !== session.baseMemory) {
+            store.registerDreamSession(ctx.threadId, { ...session, staleReplace: true });
+            throw new Error(
+              'Memory changed since this Dream run started. Call update_memory_state with action "read", fold the new entries into your condensed body, then replace again.',
+            );
+          }
+          try {
+            result = store.updateBotMemory(
+              target.kind === "project"
+                ? { kind: "project", project: target.project }
+                : { kind: "unaffiliated", botId: target.bot.id },
+              op,
+            );
+          } catch (error) {
+            // Only memory that is itself near full is compacted, not one oversized write.
+            const compaction = error instanceof MemoryLimitError && before.length >= COMPACT_TRIGGER_CHARS ? compact() : null;
+            if (compaction?.pending) {
+              throw new MemoryLimitError(
+                `This write was not saved: memory would exceed the ${MEMORY_MAX_CHARS}-character limit. ${compaction.note} Retry this write in a later turn.`,
+              );
+            }
+            if (compaction) throw new MemoryLimitError(`${error instanceof Error ? error.message : String(error)} ${compaction.note}`);
+            throw error;
+          }
           if (result.changed) publish();
+          // The base moves to what the agent now knows: a read, or a write on top of the base it already had.
+          if (session && (op.action === "read" || before === session.baseMemory)) {
+            store.registerDreamSession(ctx.threadId, {
+              ...session,
+              baseMemory: result.bot.memory,
+              staleReplace: session.staleReplace && op.action !== "replace",
+              ownWriteChars: op.action === "read" ? session.ownWriteChars : result.bot.memory.length,
+            });
+          }
+          const compaction = result.changed && result.bot.memory.length >= COMPACT_TRIGGER_CHARS ? compact()?.note : null;
           return JSON.stringify({
             botId: result.bot.id,
             kind: result.bot.kind,
             filePath: result.bot.filePath,
             changed: result.changed,
-            summary: result.summary,
+            summary: compaction ? `${result.summary} ${compaction}` : result.summary,
             memory: result.bot.memory,
           });
         });
@@ -461,6 +506,8 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         }
       }
 
+      // A Dream thread never takes a staged compose target, even when it is bound to no coordinator.
+      if (store.getDreamSession(ctx.thread.id) || store.isDreamThread(ctx.thread.id)) return { action: "proceed" };
       const inherited = await resolveUnaffiliatedOwner(bb, store, ctx.thread.id, true);
       if (inherited) {
         store.touchUsed(inherited);
@@ -488,7 +535,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
     });
 
     bb.events.on("thread.created", async ({ thread }) => {
-      if (thread.visibility === "hidden" || store.getDreamSession(thread.id)) return;
+      if (thread.visibility === "hidden" || store.getDreamSession(thread.id) || store.isDreamThread(thread.id)) return;
       const inherited = await resolveUnaffiliatedOwner(bb, store, thread.id, true);
       if (inherited) {
         store.touchUsed(inherited);
