@@ -493,6 +493,26 @@ export function createInboxService(
     return rowToMessage(getByIdStmt.get(messageId) as DbRow);
   }
 
+  const listOpenThreadIdsStmt = db.prepare(`SELECT DISTINCT thread_id FROM inbox_messages WHERE state = 'open'`);
+
+  function openQuestionThreadIds(): string[] {
+    return (listOpenThreadIdsStmt.all() as Array<{ thread_id: string }>).map((row) => row.thread_id);
+  }
+
+  // Dismisses the open questions of deleted threads, which no answer can reach. An answer already being
+  // sent fails on the deleted thread; one that landed first still records over the dismissal.
+  function dismissThreadQuestions(threadIds: readonly string[]): void {
+    const now = Date.now();
+    const dismissed = db.transaction(() =>
+      threadIds.flatMap((threadId) =>
+        (listOpenByThreadStmt.all(threadId) as DbRow[])
+          .filter((row) => updateDismissStmt.run(now, row.id).changes === 1)
+          .map((row) => ({ messageId: row.id, threadId })),
+      ),
+    )();
+    for (const signal of dismissed) bb.realtime.publish(INBOX_REALTIME_CHANNEL, { kind: "dismissed", ...signal });
+  }
+
   // ownerThreadId restricts dismissal to questions asked by that thread (agent callers).
   function dismissMessage(messageId: number, ownerThreadId?: string): InboxMessage {
     const now = Date.now();
@@ -833,6 +853,8 @@ export function createInboxService(
     openQuestionsInstruction,
     answerMessage,
     dismissMessage,
+    dismissThreadQuestions,
+    openQuestionThreadIds,
     executeDismissTool,
     executeMessageTool,
   };

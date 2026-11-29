@@ -131,6 +131,8 @@ export async function resolveUnaffiliatedOwner(
 }
 
 const NEEDS_READ = Symbol("needs read");
+// The SDK's cap on threadIds per call.
+const THREAD_IDS_PER_READ = 200;
 
 // A deleted thread ends an ownership walk like a missing one.
 const liveLinks = (row: ThreadLinks & { deletedAt?: number | null }): ThreadLinks | null => (row.deletedAt == null ? row : null);
@@ -145,6 +147,26 @@ async function readLinks(bb: BbPluginApi, threadIds: string[]): Promise<Map<stri
     }
   }
   return found;
+}
+
+// The given threads that still exist, archived and hidden ones included. Throws when a read fails.
+export async function existingThreadIds(bb: BbPluginApi, threadIds: readonly string[]): Promise<Set<string>> {
+  const existing = new Set<string>();
+  for (let i = 0; i < threadIds.length; i += THREAD_IDS_PER_READ) {
+    for (const [id, links] of await readLinks(bb, threadIds.slice(i, i + THREAD_IDS_PER_READ))) if (links) existing.add(id);
+  }
+  // A thread unarchived between the archived and the unarchived listing is in neither, so a miss is
+  // confirmed by a read that covers both at once (it also lists descendants, so it runs on misses only).
+  const missed = threadIds.filter((id) => !existing.has(id));
+  for (let i = 0; i < missed.length; i += THREAD_IDS_PER_READ) {
+    const { threads } = await bb.sdk.threads.experimental_listDescendants({
+      threadIds: missed.slice(i, i + THREAD_IDS_PER_READ),
+      includeArchived: true,
+      includeHidden: true,
+    });
+    for (const thread of threads) existing.add(thread.threadId);
+  }
+  return existing;
 }
 
 // The coordinator owning each listed thread, or null when it belongs to its project's bot, by the same
@@ -185,8 +207,8 @@ export async function unaffiliatedOwners(
       return new Map(resolved.map(({ threadId, botId }) => [threadId, botId]));
     }
     const ids = [...missing];
-    for (let i = 0; i < ids.length; i += 200) {
-      for (const [id, links] of await readLinks(bb, ids.slice(i, i + 200))) known.set(id, links);
+    for (let i = 0; i < ids.length; i += THREAD_IDS_PER_READ) {
+      for (const [id, links] of await readLinks(bb, ids.slice(i, i + THREAD_IDS_PER_READ))) known.set(id, links);
     }
   }
 }

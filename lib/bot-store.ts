@@ -139,6 +139,14 @@ function atomicWrite(filePath: string, content: string): void {
   }
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+// ID-to-ID maps keep only non-empty string values, so no reader or host read sees a malformed ID.
+const idMap = (value: unknown): Record<string, string> =>
+  isRecord(value) ? Object.fromEntries(Object.entries(value).filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0)) : {};
+const timeMap = (value: unknown): Record<string, number> =>
+  isRecord(value) ? Object.fromEntries(Object.entries(value).filter((e): e is [string, number] => typeof e[1] === "number")) : {};
+
 export function resolveProjectPath(project: ProjectSummary): string {
   const defaultSource = project.sources?.find((source) => source.isDefault) ?? project.sources?.[0];
   return defaultSource?.path?.trim() || project.id;
@@ -153,8 +161,10 @@ export function defaultRootDir(): string {
   return process.env.BB_PROJECT_BOTS_DIR?.trim() || join(homedir(), ".bb", "project-bots");
 }
 
+const SAFE_BOT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
 function assertSafeBotId(botId: string): void {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(botId)) {
+  if (!SAFE_BOT_ID.test(botId)) {
     throw new Error(`Invalid bot ID: ${botId}`);
   }
 }
@@ -229,13 +239,13 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
       }
 
       return {
-        threadBindings: parsed.threadBindings && typeof parsed.threadBindings === "object" ? parsed.threadBindings : {},
-        lastViewed: parsed.lastViewed && typeof parsed.lastViewed === "object" ? parsed.lastViewed : {},
-        routingThreads: parsed.routingThreads && typeof parsed.routingThreads === "object" ? parsed.routingThreads : {},
-        lastUsedAt: parsed.lastUsedAt && typeof parsed.lastUsedAt === "object" ? parsed.lastUsedAt : {},
+        threadBindings: idMap(parsed.threadBindings),
+        lastViewed: idMap(parsed.lastViewed),
+        routingThreads: idMap(parsed.routingThreads),
+        lastUsedAt: timeMap(parsed.lastUsedAt),
         pinnedBotIds: Array.isArray(parsed.pinnedBotIds) ? parsed.pinnedBotIds.filter((x): x is string => typeof x === "string") : [],
         settledBotIds: Array.isArray(parsed.settledBotIds) ? parsed.settledBotIds.filter((x): x is string => typeof x === "string") : [],
-        settledThreads: parsed.settledThreads && typeof parsed.settledThreads === "object" ? parsed.settledThreads : {},
+        settledThreads: timeMap(parsed.settledThreads),
         threadOrder: cleanThreadOrder,
         specialThreads: cleanSpecials,
         dreamConfig: {
@@ -245,8 +255,12 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
           intervalMinutes: typeof dc?.intervalMinutes === "number" && dc.intervalMinutes >= 5 ? dc.intervalMinutes : 60,
         },
         dreamThreadId: typeof parsed.dreamThreadId === "string" && parsed.dreamThreadId ? parsed.dreamThreadId : null,
-        dreamState: parsed.dreamState && typeof parsed.dreamState === "object" ? parsed.dreamState : {},
-        assignedBy: parsed.assignedBy && typeof parsed.assignedBy === "object" ? parsed.assignedBy : {},
+        dreamState: Object.fromEntries(
+          Object.entries(isRecord(parsed.dreamState) ? parsed.dreamState : {})
+            .filter((entry): entry is [string, BotDreamState] => isRecord(entry[1]))
+            .map(([botId, dream]) => [botId, { ...dream, processedThreadSeq: isRecord(dream.processedThreadSeq) ? dream.processedThreadSeq : {} }]),
+        ),
+        assignedBy: idMap(parsed.assignedBy),
       };
     } catch {
       return {
@@ -492,6 +506,23 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     forgetState({ botIds: [botId] });
   }
 
+  // Every thread ID the runtime state names: the ones forgetState drops for deleted threads.
+  function referencedThreadIds(): string[] {
+    const state = loadState();
+    const ids = new Set([
+      ...Object.keys(state.threadBindings),
+      ...Object.entries(state.assignedBy).flat(),
+      ...Object.keys(state.specialThreads),
+      ...Object.keys(state.settledThreads),
+      ...Object.values(state.lastViewed),
+      ...Object.values(state.routingThreads),
+      ...Object.values(state.threadOrder).flat(),
+      ...Object.values(state.dreamState).flatMap((dream) => Object.keys(dream.processedThreadSeq)),
+      ...(state.dreamThreadId ? [state.dreamThreadId] : []),
+    ]);
+    return [...ids];
+  }
+
   // Drops runtime state of deleted bots and deleted threads in one state write. Bot markdown files are untouched.
   function forgetState(gone: { botIds?: readonly string[]; threadIds?: readonly string[] }): boolean {
     const bots = new Set(gone.botIds ?? []);
@@ -529,7 +560,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
         delete state.dreamState[botId];
         continue;
       }
-      for (const threadId of threads) delete dream.processedThreadSeq?.[threadId];
+      for (const threadId of threads) delete dream.processedThreadSeq[threadId];
     }
     for (const botId of bots) delete state.lastUsedAt[botId];
     state.pinnedBotIds = state.pinnedBotIds.filter((id) => !bots.has(id));
@@ -568,6 +599,25 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     const filePath = join(dir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.md`);
     atomicWrite(filePath, memory);
     return filePath;
+  }
+
+  // Compaction backups of a bot whose file is gone (deleted by hand, or a delete whose removal failed):
+  // there is no memory left for them to undo. Only directories named like a bot ID are touched.
+  function pruneOrphanBackups(): string[] {
+    const backupsRoot = join(rootDir, "compaction-backups");
+    if (!existsSync(backupsRoot)) return [];
+    const pruned: string[] = [];
+    for (const entry of readdirSync(backupsRoot, { withFileTypes: true })) {
+      const botId = entry.name;
+      if (!entry.isDirectory() || !SAFE_BOT_ID.test(botId)) continue;
+      const botFile = botId.startsWith("projbot_")
+        ? join(rootDir, `${botId.slice("projbot_".length)}.md`)
+        : join(unaffiliatedRoot, botId, "bot.md");
+      if (existsSync(botFile)) continue;
+      rmSync(join(backupsRoot, botId), { recursive: true, force: true });
+      pruned.push(botId);
+    }
+    return pruned;
   }
 
   function bindThread(threadId: string, unaffiliatedBotId: string): boolean {
@@ -946,8 +996,10 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     updateUnaffiliatedBot,
     deleteUnaffiliatedBot,
     forgetState,
+    referencedThreadIds,
     updateBotMemory,
     backupMemory,
+    pruneOrphanBackups,
     bindThread,
     bindThreads,
     threadBinding,

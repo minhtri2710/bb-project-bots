@@ -22,6 +22,7 @@ import { MEMORY_MAX_CHARS, MemoryLimitError, applyMemoryOperation } from "./lib/
 import { untracedMemoryBlocks } from "./lib/memory-decay";
 import { createInboxService } from "./lib/inbox-server";
 import { runLifecycleSweep } from "./lib/lifecycle-sweep";
+import { reconcileState } from "./lib/state-reconcile";
 import {
   findBotTarget,
   getPersonalProjectId,
@@ -595,8 +596,14 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       }
     });
 
-    // Every deletion path (lifecycle sweep, user, cascaded children) drops the thread's runtime state here.
+    // A deletion BB reports drops the thread's runtime state and open questions here; the reconcile pass
+    // after each lifecycle sweep catches the ones it does not report.
     bb.events.on("thread.deleted", ({ thread }) => {
+      try {
+        inbox.dismissThreadQuestions([thread.id]);
+      } catch (error) {
+        bb.log.warn(`thread.deleted: could not dismiss the open questions of ${thread.id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
       if (store.forgetState({ threadIds: [thread.id] })) publish();
     });
 
@@ -612,10 +619,11 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       await runDreamSweep(bb, store, publish);
     });
 
-    // Automatic lifecycle sweep (auto-archive settled threads, auto-delete archived threads, auto-delete empty projects)
+    // Automatic lifecycle sweep (auto-archive settled threads, auto-delete archived threads, auto-delete empty projects),
+    // then a reconcile pass that runs whatever the sweep settings are
     // A slow sweep must not overlap the next tick: two sweeps would act on each other's stale reads.
-    // shortcut: a sweep running over an hour counts as hung and no longer blocks; pass an AbortSignal
-    // to its SDK calls if hangs show up in the log.
+    // shortcut: a sweep (with its reconcile pass) running over an hour counts as hung and no longer
+    // blocks; pass an AbortSignal to its SDK calls if hangs show up in the log.
     let sweepStartedAt: number | null = null;
     bb.background.schedule("lifecycle-sweep", "*/15 * * * *", async () => {
       if (sweepStartedAt !== null && Date.now() - sweepStartedAt < HOUR_MS) {
@@ -625,8 +633,16 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       const startedAt = Date.now();
       sweepStartedAt = startedAt;
       try {
-        const currentSettings = await readPluginSettings();
-        await runLifecycleSweep(bb, store, currentSettings, publish);
+        try {
+          await runLifecycleSweep(bb, store, await readPluginSettings(), publish);
+        } finally {
+          // After the sweep, so what it deleted this tick is reconciled too
+          try {
+            if (await reconcileState(bb, store, inbox)) publish();
+          } catch (error) {
+            bb.log.warn(`lifecycle-sweep: reconcile failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
       } finally {
         if (sweepStartedAt === startedAt) sweepStartedAt = null;
       }

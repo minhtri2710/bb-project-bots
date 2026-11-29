@@ -91,6 +91,11 @@ async function setup() {
       .filter((t) => (args?.archived ? t.archivedAt !== null : t.archivedAt === null) && (!args?.projectId || t.projectId === args.projectId) && (!args?.threadIds || args.threadIds.includes(t.id)))
       .slice(args?.offset ?? 0, (args?.offset ?? 0) + (args?.limit ?? 50));
 
+  // Like the host: the listed threads that exist, archived and hidden ones included
+  const listDescendants = async ({ threadIds }: { threadIds: readonly string[] }) => ({
+    threads: threadIds.filter((id) => threads.has(id)).map((threadId) => ({ threadId, descendantIds: [] })),
+  });
+
   const host = createFakePluginHost({
     pluginId: "bb-project-bots",
     agentSkillIds: ["project-bots", "inbox"],
@@ -120,6 +125,7 @@ async function setup() {
         queuedMessages: {
           list: async ({ threadId }) => (queuedByThread.get(threadId) ?? []) as never,
         },
+        experimental_listDescendants: listDescendants,
         send: sendMock,
         spawn: spawnMock,
         wait: waitMock,
@@ -136,7 +142,7 @@ async function setup() {
     rmSync(rootDir, { recursive: true, force: true });
   });
 
-  return { rootDir, alpha, beta, personal, threads, listThreads, outlines, queuedByThread, host, sendMock, spawnMock, waitMock, archiveMock, clearContextMock, updateThreadMock };
+  return { rootDir, alpha, beta, personal, threads, listThreads, listDescendants, outlines, queuedByThread, host, sendMock, spawnMock, waitMock, archiveMock, clearContextMock, updateThreadMock };
 }
 
 describe("bb-project-bots server", () => {
@@ -1558,6 +1564,96 @@ describe("bb-project-bots server", () => {
     expect(sameProject.delivered).toBe(true);
     expect(sameProject.threadId).toBe(created.threadId);
     expect(sendMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a deleted thread's open Inbox questions are dismissed on thread.deleted", async () => {
+    const { host, threads, stateOf, kinds } = await setupAskedQuestion();
+    const { errors } = await host.harness.behavior.emitThreadEvent("thread.deleted", { thread: threads.get("thr_asker")! });
+    expect(errors).toEqual([]);
+    expect(await stateOf()).toMatchObject({ state: "dismissed" });
+    expect(kinds()).toContain("dismissed");
+  });
+
+  // BB has no project.deleted event and may not send thread.deleted for every thread a deletion takes along.
+  it("each sweep tick drops the state and open Inbox questions of threads that no longer exist, and changes nothing when a read fails", async () => {
+    const { alpha, beta, threads, listDescendants, host, rootDir, stateOf } = await setupAskedQuestion();
+    const alphaBot = `projbot_${projectBotHash("/work/alpha")}`;
+    const betaBot = `projbot_${projectBotHash("/work/beta")}`;
+    for (const [id, projectId] of [["thr_gone", alpha.id], ["thr_kept", alpha.id], ["thr_beta", beta.id]] as const) {
+      threads.set(id, makeThreadResponse({ id, projectId }));
+    }
+    await host.harness.behavior.callRpc("conversation_viewed", { threadId: "thr_beta" });
+    await host.harness.behavior.callRpc("conversation_viewed", { threadId: "thr_gone" });
+    for (const threadId of ["thr_gone", "thr_kept"]) await host.harness.behavior.callRpc("thread_settle_set", { threadId, settled: true });
+    for (const botId of [alphaBot, betaBot]) await host.harness.behavior.callRpc("bot_pin_set", { botId, pinned: true });
+    const kept = JSON.parse(
+      String(
+        await host.harness.behavior.callAgentTool(
+          "message",
+          { text: "**Still here?**", query: [{ text: "Keep it?", kind: "confirm" }] },
+          { threadId: "thr_kept", projectId: alpha.id },
+        ),
+      ),
+    ) as { id: number };
+    const keptState = async () =>
+      ((await host.harness.behavior.callRpc("get_message", { messageId: kept.id })) as { message: { state: string } }).message.state;
+    const botFiles = readdirSync(rootDir).filter((file) => file.endsWith(".md"));
+    expect(botFiles).toHaveLength(2);
+    // Compaction backups: of a live project bot and coordinator, of two bots whose file is gone, and a
+    // directory this plugin did not name
+    const chief = (await host.harness.behavior.callRpc("bot_create_unaffiliated", {
+      name: "Chief",
+      role: "Coordinator",
+      avatar: { color: "#6d5efc", shape: "blob", expression: "curious", motion: "calm" },
+    })) as BotRecordDto;
+    const backup = (botId: string) => join(rootDir, "compaction-backups", botId);
+    for (const botId of [alphaBot, chief.id, "projbot_0dead0", "bot_gone", "not a bot"]) {
+      mkdirSync(backup(botId), { recursive: true });
+      writeFileSync(join(backup(botId), "memory.md"), "## Facts\n");
+    }
+    const allFiles = () => readdirSync(rootDir, { recursive: true }).filter((file) => String(file).endsWith(".md")).sort();
+    const filesBefore = allFiles();
+
+    // Deleted by hand, with no events: thr_gone, the asking thread, and project beta with its thread
+    for (const id of ["thr_gone", "thr_asker", "thr_beta"]) threads.delete(id);
+    host.harness.sdk.stub("projects.list", (async () => [alpha]) as never);
+    const state = () => readFileSync(join(rootDir, ".state.json"), "utf8");
+    const before = state();
+
+    host.harness.sdk.stub("threads.experimental_listDescendants", (async () => {
+      throw new Error("host unavailable");
+    }) as never);
+    await host.harness.runSchedule("lifecycle-sweep");
+    expect(state()).toBe(before);
+    expect(await stateOf()).toMatchObject({ state: "open" });
+
+    host.harness.sdk.stub("threads.experimental_listDescendants", listDescendants as never);
+    await host.harness.runSchedule("lifecycle-sweep");
+    const after = JSON.parse(state()) as {
+      settledThreads: Record<string, number>;
+      lastViewed: Record<string, string>;
+      pinnedBotIds: string[];
+    };
+    expect(Object.keys(after.settledThreads)).toEqual(["thr_kept"]);
+    expect(after.lastViewed).toEqual({});
+    // Bot state stays, even of the deleted project's bot: no read tells that a project bot is gone
+    expect(after.pinnedBotIds).toEqual([alphaBot, betaBot]);
+    expect(await stateOf()).toMatchObject({ state: "dismissed" });
+    expect(await keptState()).toBe("open");
+    expect(allFiles()).toEqual(filesBefore.filter((file) => !/projbot_0dead0|bot_gone/.test(String(file))));
+    for (const botId of [alphaBot, chief.id, "not a bot"]) expect(existsSync(backup(botId)), botId).toBe(true);
+  });
+
+  it("reconcile keeps a thread the listings miss while it is unarchived", async () => {
+    const { alpha, threads, listThreads, host, rootDir } = await setup();
+    threads.set("thr_kept", makeThreadResponse({ id: "thr_kept", projectId: alpha.id }));
+    await host.harness.behavior.callRpc("thread_settle_set", { threadId: "thr_kept", settled: true });
+    // Unarchived between the unarchived and the archived listing, so in neither
+    host.harness.sdk.stub("threads.list", (async (args: Parameters<typeof listThreads>[0]) =>
+      (await listThreads(args)).filter((t) => t.id !== "thr_kept")) as never);
+    await host.harness.runSchedule("lifecycle-sweep");
+    const settled = (JSON.parse(readFileSync(join(rootDir, ".state.json"), "utf8")) as { settledThreads: object }).settledThreads;
+    expect(Object.keys(settled)).toEqual(["thr_kept"]);
   });
 
   it("skips a scheduled lifecycle sweep while the previous one is still running", async () => {
