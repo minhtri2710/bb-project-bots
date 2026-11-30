@@ -350,7 +350,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           instruction: fields.instruction ?? existing?.instruction,
           rolePrompt: fields.rolePrompt ?? existing?.rolePrompt,
         };
-        const record = await promoteSpecialThread(parse(specialThreadSetInputSchema, merged));
+        const record = await promoteSpecialThread(parse(specialThreadSetInputSchema, merged), ctx.threadId);
         return JSON.stringify(record);
       },
     });
@@ -864,7 +864,8 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
     });
 
     // Special thread operations shared by the sidebar RPCs and the special_thread agent tool
-    async function promoteSpecialThread(input: SpecialThreadSetInput) {
+    // senderThreadId is the bot thread that made the change; the sidebar RPC (the user) passes none.
+    async function promoteSpecialThread(input: SpecialThreadSetInput, senderThreadId?: string) {
       const thread = await bb.sdk.threads.get({ threadId: input.threadId });
       if (!thread || thread.deletedAt !== null) {
         throw new Error(`Thread "${input.threadId}" not found.`);
@@ -884,11 +885,24 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           `Thread "${input.threadId}" belongs to bot "${resolved.bot.name}" (${resolved.bot.id}), not "${input.botId}".`,
         );
       }
+      const previousRole = store.getSpecialThread(input.threadId)?.rolePrompt;
       const { record } = store.setSpecialThread({
         ...input,
         botId: resolved.bot.id,
       });
       publish();
+      // A running session keeps the instructions it started with, so the thread hears a role change as a message.
+      if (record.rolePrompt !== previousRole && senderThreadId !== record.threadId) {
+        const text = record.rolePrompt
+          ? `Your current role as the **${record.name}** Special thread follows. It replaces any earlier role text in this conversation:\n\n${record.rolePrompt}`
+          : `Your role prompt as the **${record.name}** Special thread was removed. Disregard any earlier role text in this conversation.`;
+        try {
+          await bb.sdk.threads.send({ threadId: record.threadId, input: [{ type: "text", text, mentions: [] }], mode: "queue-if-active", senderThreadId });
+        } catch (error) {
+          // The role is saved, so a retry sees no change; the caller must deliver it.
+          throw new Error(`Saved the role of "${record.name}", but could not tell ${record.threadId} (${error instanceof Error ? error.message : String(error)}). Send it the new role with message.`);
+        }
+      }
       return record;
     }
 

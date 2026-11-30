@@ -1147,6 +1147,37 @@ describe("bb-project-bots server", () => {
     })) as { threadId: string; name: string; icon: string };
     expect(special.name).toBe("Lander");
 
+    // The live Lander session is told every role change: instructions reach a running session only when it restarts
+    const landerFields = { threadId: "thr_lander", botId: alphaBotId, name: "Lander", icon: "merge", instruction: "Work in a git worktree and message Lander with your worktree directory when ready to merge." };
+    const roleUpdates = () =>
+      (sendMock.mock.calls as unknown as Array<[{ threadId: string; mode: string; input: unknown }]>)
+        .map(([args]) => args)
+        .filter((args) => args.threadId === "thr_lander");
+    expect(roleUpdates()).toHaveLength(1);
+    expect(roleUpdates()[0]).toMatchObject({ mode: "queue-if-active" });
+    expect(JSON.stringify(roleUpdates()[0]!.input)).toContain("merging worktrees into main");
+    await host.harness.behavior.callRpc("special_thread_set", {
+      ...landerFields,
+      icon: "shield",
+      rolePrompt: "You are the Lander responsible for merging worktrees into main and pushing.",
+    });
+    expect(roleUpdates()).toHaveLength(1);
+    await host.harness.behavior.callRpc("special_thread_set", { ...landerFields, rolePrompt: "You are the Lander; push without --subject." });
+    expect(roleUpdates()).toHaveLength(2);
+    expect(JSON.stringify(roleUpdates()[1]!.input)).toContain("push without --subject");
+    await host.harness.behavior.callRpc("special_thread_set", { ...landerFields, rolePrompt: "" });
+    expect(roleUpdates()).toHaveLength(3);
+    expect(JSON.stringify(roleUpdates()[2]!.input)).not.toContain("push without --subject");
+    // A failed notice is reported, not swallowed: the role is saved, so a retry would send nothing
+    sendMock.mockRejectedValueOnce(new Error("host down"));
+    await expect(host.harness.behavior.callRpc("special_thread_set", { ...landerFields, rolePrompt: "Land first." })).rejects.toThrow(/could not tell thr_lander/);
+    await host.harness.behavior.callRpc("special_thread_set", {
+      ...landerFields,
+      color: "#f59e0b",
+      rolePrompt: "You are the Lander responsible for merging worktrees into main and pushing.",
+    });
+    sendMock.mockClear();
+
     // sidebar_state reflects special thread and puts newly promoted special thread at top of threadOrder
     const state = (await host.harness.behavior.callRpc("sidebar_state", null)) as {
       threadOrder: Array<{ botId: string; threadIds: string[] }>;
@@ -1632,7 +1663,7 @@ describe("bb-project-bots server", () => {
   });
 
   it("special_thread tool: project bots manage only their own Special threads; coordinators manage any project bot's", async () => {
-    const { alpha, beta, threads, host, spawnMock } = await setup();
+    const { alpha, beta, threads, host, spawnMock, sendMock } = await setup();
     const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;
     const betaBotId = `projbot_${projectBotHash("/work/beta")}`;
     threads.set("thr_alpha", makeThreadResponse({ id: "thr_alpha", projectId: alpha.id }));
@@ -1720,6 +1751,13 @@ describe("bb-project-bots server", () => {
       String(await call({ action: "set", threadId: "thr_alpha_2", name: "Deployer", icon: "rocket", instruction: "Deploy." }, asChief)),
     ) as { botId: string; name: string };
     expect(promoted).toMatchObject({ botId: alphaBotId, name: "Deployer" });
+
+    // A role change reaches the Special thread as a message from the bot that made it, never from the thread itself
+    sendMock.mockClear();
+    await call({ action: "set", threadId: "thr_alpha_2", rolePrompt: "Deploy only tagged builds." }, asChief);
+    expect(sendMock).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thr_alpha_2", senderThreadId: chiefThread.threadId }));
+    await call({ action: "set", threadId: "thr_alpha_2", rolePrompt: "Deploy only signed builds." }, { threadId: "thr_alpha_2", projectId: alpha.id });
+    expect(sendMock).toHaveBeenCalledTimes(1);
     expect(JSON.parse(String(await call({ action: "remove", threadId: "thr_beta" }, asChief)))).toEqual({ threadId: "thr_beta", removed: true });
 
     const state = (await host.harness.behavior.callRpc("sidebar_state", null)) as { specialThreads: Array<{ threadId: string }> };
