@@ -311,6 +311,10 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           instruction: input.instruction ?? undefined,
           rolePrompt: input.rolePrompt ?? undefined,
         };
+        const execution = {
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.reasoningLevel ? { reasoningLevel: input.reasoningLevel } : {}),
+        };
 
         if (input.action === "create") {
           if (input.threadId) {
@@ -318,14 +322,19 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           }
           const botId = await ownerBotId(input.botId);
           authorize(botId);
-          const created = await createSpecialThread(parse(specialThreadCreateInputSchema, { botId, ...fields }));
+          const created = await createSpecialThread(parse(specialThreadCreateInputSchema, { botId, ...fields }), {
+            ...(input.providerId ? { providerId: input.providerId } : {}),
+            ...execution,
+          });
           return JSON.stringify(created);
         }
+        if (input.providerId) throw new Error("providerId applies only to create: a thread keeps its provider. Pass model or reasoningLevel to set.");
 
         if (!input.threadId) throw new Error(`threadId is required for action "${input.action}".`);
         const existing = store.getSpecialThread(input.threadId);
 
         if (input.action === "remove") {
+          if (input.model || input.reasoningLevel) throw new Error("model and reasoningLevel apply only to create and set.");
           if (!existing) throw new Error(`Thread "${input.threadId}" is not a Special thread.`);
           authorize(existing.botId);
           await demoteSpecialThread(existing.threadId, ctx.threadId);
@@ -354,7 +363,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           instruction: fields.instruction ?? existing?.instruction,
           rolePrompt: fields.rolePrompt ?? existing?.rolePrompt,
         };
-        const record = await promoteSpecialThread(parse(specialThreadSetInputSchema, merged), ctx.threadId);
+        const record = await promoteSpecialThread(parse(specialThreadSetInputSchema, merged), ctx.threadId, execution);
         return JSON.stringify(record);
       },
     });
@@ -870,7 +879,11 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
 
     // Special thread operations shared by the sidebar RPCs and the special_thread agent tool
     // senderThreadId is the bot thread that made the change; the sidebar RPC (the user) passes none.
-    async function promoteSpecialThread(input: SpecialThreadSetInput, senderThreadId?: string) {
+    async function promoteSpecialThread(
+      input: SpecialThreadSetInput,
+      senderThreadId?: string,
+      execution: { model?: string; reasoningLevel?: string } = {},
+    ) {
       const thread = await bb.sdk.threads.get({ threadId: input.threadId });
       if (!thread || thread.deletedAt !== null) {
         throw new Error(`Thread "${input.threadId}" not found.`);
@@ -891,6 +904,12 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         );
       }
       const previous = store.getSpecialThread(input.threadId);
+      // Checked, then applied, before saving: a model the host refuses saves nothing, and a save the store would
+      // refuse changes no model. The host applies the model from the next turn.
+      if (execution.model || execution.reasoningLevel) {
+        store.assertSpecialThreadSavable(input);
+        await bb.sdk.threads.update({ threadId: input.threadId, ...execution });
+      }
       const { record } = store.setSpecialThread({
         ...input,
         botId: resolved.bot.id,
@@ -912,7 +931,10 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       return record;
     }
 
-    async function createSpecialThread(input: SpecialThreadCreateInput) {
+    async function createSpecialThread(
+      input: SpecialThreadCreateInput,
+      execution: { providerId?: string; model?: string; reasoningLevel?: string } = {},
+    ) {
       const projects = await listStandardProjects(bb);
       const matched = projects.find((project) => {
         const bot = store.readProjectBot(project);
@@ -924,15 +946,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         );
       }
       const { bot } = store.ensureProjectBot(matched);
-      const lowerName = input.name.trim().toLowerCase();
-      const duplicate = store
-        .listSpecialThreadsForBot(bot.id)
-        .find((s) => s.name.toLowerCase() === lowerName);
-      if (duplicate) {
-        throw new Error(
-          `A Special thread named "${duplicate.name}" (${duplicate.threadId}) already exists on this bot. Pick a unique name.`,
-        );
-      }
+      store.assertSpecialThreadSavable({ botId: bot.id, name: input.name });
 
       const trimmedName = input.name.trim();
       const rolePart = input.rolePrompt?.trim()
@@ -942,6 +956,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         projectId: matched.id,
         environment: { type: "project-default" },
         title: trimmedName,
+        ...execution,
         prompt: `You have been created as the **${trimmedName}** Special thread for ${matched.name}.${rolePart}\n\nAcknowledge briefly that you are ready.`,
       });
       const { record } = store.setSpecialThread({

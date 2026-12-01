@@ -894,19 +894,8 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     rolePrompt?: string;
   }): { record: SpecialThreadRecord; created: boolean } {
     const state = loadState();
+    assertSpecialNameFree(state, input);
     const trimmedName = input.name.trim();
-    const lowerName = trimmedName.toLowerCase();
-    const duplicate = Object.values(state.specialThreads).find(
-      (s) =>
-        s.botId === input.botId &&
-        s.threadId !== input.threadId &&
-        s.name.toLowerCase() === lowerName,
-    );
-    if (duplicate) {
-      throw new Error(
-        `A Special thread named "${duplicate.name}" (${duplicate.threadId}) already exists on this bot. Pick a unique name.`,
-      );
-    }
     const existing = state.specialThreads[input.threadId];
     const now = Date.now();
     const record: SpecialThreadRecord = {
@@ -931,6 +920,27 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     }
     saveState(state);
     return { record, created: !existing };
+  }
+
+  // Throws when another Special thread of the bot has the name (case-insensitive), as setSpecialThread would.
+  function assertSpecialNameFree(
+    state: RuntimeState,
+    input: { threadId?: string; botId: string; name: string },
+  ): void {
+    const lowerName = input.name.trim().toLowerCase();
+    const duplicate = Object.values(state.specialThreads).find(
+      (s) => s.botId === input.botId && s.threadId !== input.threadId && s.name.toLowerCase() === lowerName,
+    );
+    if (duplicate) {
+      throw new Error(
+        `A Special thread named "${duplicate.name}" (${duplicate.threadId}) already exists on this bot. Pick a unique name.`,
+      );
+    }
+  }
+
+  // Without a threadId, for a Special thread not yet spawned.
+  function assertSpecialThreadSavable(input: { threadId?: string; botId: string; name: string }): void {
+    assertSpecialNameFree(loadState(), input);
   }
 
   function removeSpecialThread(threadId: string): boolean {
@@ -1032,6 +1042,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     threadOrderForBot,
     allThreadOrders,
     setSpecialThread,
+    assertSpecialThreadSavable,
     removeSpecialThread,
     getSpecialThread,
     listSpecialThreadsForBot,

@@ -1975,6 +1975,59 @@ describe("bb-project-bots server", () => {
     expect(state.specialThreads.map((s) => s.threadId).sort()).toEqual([created.threadId, "thr_alpha_2"].sort());
   });
 
+  it("special_thread tool runs a new Special thread's first turn on the given model; set applies one from the next turn", async () => {
+    const { alpha, threads, host, spawnMock, updateThreadMock } = await setup();
+    threads.set("thr_alpha", makeThreadResponse({ id: "thr_alpha", projectId: alpha.id }));
+    const call = (input: Record<string, unknown>) =>
+      host.harness.behavior.callAgentTool("special_thread", input, { threadId: "thr_alpha", projectId: alpha.id });
+    const nameOf = async (threadId: string) =>
+      ((await host.harness.behavior.callRpc("sidebar_state", null)) as { specialThreads: Array<{ threadId: string; name: string }> }).specialThreads.find(
+        (s) => s.threadId === threadId,
+      )?.name;
+
+    const created = JSON.parse(
+      String(
+        await call({
+          action: "create",
+          name: "Lander",
+          icon: "merge",
+          instruction: "Message Lander to merge.",
+          providerId: "claude-code",
+          model: "claude-sonnet-5-5",
+          reasoningLevel: "high",
+        }),
+      ),
+    ) as { threadId: string };
+    expect(spawnMock).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: alpha.id, providerId: "claude-code", model: "claude-sonnet-5-5", reasoningLevel: "high" }),
+    );
+
+    // A taken name spawns nothing
+    await expect(call({ action: "create", name: "lander", icon: "merge", instruction: "Merge." })).rejects.toThrow(/already exists/);
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+
+    // Without execution fields, set leaves the thread's model alone
+    await call({ action: "set", threadId: created.threadId, instruction: "Message Lander with the PR." });
+    expect(updateThreadMock).not.toHaveBeenCalled();
+
+    await call({ action: "set", threadId: created.threadId, model: "claude-opus-5-5", reasoningLevel: "low" });
+    expect(updateThreadMock).toHaveBeenCalledWith({ threadId: created.threadId, model: "claude-opus-5-5", reasoningLevel: "low" });
+
+    // A thread keeps its provider; a model the host refuses saves none of the other changes
+    await expect(call({ action: "set", threadId: created.threadId, providerId: "codex" })).rejects.toThrow(/providerId/);
+    updateThreadMock.mockRejectedValueOnce(new Error("Unknown model bogus"));
+    await expect(call({ action: "set", threadId: created.threadId, name: "Merger", model: "bogus" })).rejects.toThrow(/Unknown model bogus/);
+    expect(await nameOf(created.threadId)).toBe("Lander");
+    // ...and a save the store refuses changes no model
+    updateThreadMock.mockClear();
+    threads.set("thr_alpha_2", makeThreadResponse({ id: "thr_alpha_2", projectId: alpha.id }));
+    await call({ action: "set", threadId: "thr_alpha_2", name: "Reviewer", icon: "shield", instruction: "Review." });
+    await expect(call({ action: "set", threadId: created.threadId, name: "reviewer", model: "claude-opus-5-5" })).rejects.toThrow(/already exists/);
+    expect(updateThreadMock).not.toHaveBeenCalled();
+    await expect(call({ action: "remove", threadId: created.threadId, model: "claude-opus-5-5" })).rejects.toThrow(/create and set/);
+    expect(await nameOf(created.threadId)).toBe("Lander");
+  });
+
   it("creates Special threads directly on project bots; cross-project delivery needs the exact thread ID", async () => {
     const { alpha, beta, threads, host, sendMock } = await setup();
     const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;

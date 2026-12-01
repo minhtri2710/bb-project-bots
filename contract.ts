@@ -159,6 +159,11 @@ export const specialThreadToolSchema = z.object({
     "Standing instruction added to every other thread of the bot, max 4000 characters.",
   ),
   rolePrompt: z.string().nullish().describe("Prompt added only to the Special thread itself, max 4000 characters. Pass an empty string to clear it."),
+  providerId: z.string().trim().min(1).nullish().describe("create only: the agent provider the new thread runs on (e.g. claude-code). Omitted uses the project default."),
+  model: z.string().trim().min(1).nullish().describe(
+    "Model the thread runs on. create: from its first turn; set: from its next turn, within the thread's current provider.",
+  ),
+  reasoningLevel: z.string().trim().min(1).nullish().describe("Reasoning level, applied like model."),
 }).strict();
 export type SpecialThreadToolInput = z.infer<typeof specialThreadToolSchema>;
 
