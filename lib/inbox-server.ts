@@ -17,7 +17,7 @@ import {
   gist,
   replyText,
 } from "./inbox-questions";
-import { assignmentFrom, findBotTarget, reportBackInput, resolveThreadBot, sendBotMessage } from "./messaging";
+import { assignmentFrom, findBotTarget, reportBackInput, resolveThreadBot, sendBotMessage, sendFromThread } from "./messaging";
 
 const NOT_OPEN = "These questions are no longer open";
 const THREAD_ID_RE = /^thr_[a-zA-Z0-9_-]+$/;
@@ -704,9 +704,8 @@ export function createInboxService(
       const senderBot = await resolveBotSummary(ctx.threadId);
       const framed = formatDirectThreadMessage(ctx.threadId, senderBot, text);
       try {
-        await bb.sdk.threads.send({
+        await sendFromThread(bb, {
           threadId: parentThreadId,
-          mode: "queue-if-active",
           senderThreadId: ctx.threadId,
           input: [{ type: "text", text: framed, mentions: [] }],
         });
@@ -748,9 +747,8 @@ export function createInboxService(
       const coordinator =
         senderBot?.kind === "unaffiliated" ? assignmentFrom(ctx.threadId, senderBot, (await resolveBotSummary(to))?.kind) : null;
       try {
-        await bb.sdk.threads.send({
+        await sendFromThread(bb, {
           threadId: to,
-          mode: "queue-if-active",
           senderThreadId: ctx.threadId,
           input: [{ type: "text", text: framed, mentions: [] }, ...(coordinator ? [reportBackInput(coordinator)] : [])],
         });
@@ -824,9 +822,8 @@ export function createInboxService(
 
         const framed = formatDirectThreadMessage(ctx.threadId, senderBot, text);
         try {
-          await bb.sdk.threads.send({
+          await sendFromThread(bb, {
             threadId: matchingSpecial.threadId,
-            mode: "queue-if-active",
             senderThreadId: ctx.threadId,
             input: [{ type: "text", text: framed, mentions: [] }],
           });

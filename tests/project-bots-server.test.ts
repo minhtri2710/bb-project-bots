@@ -12,6 +12,7 @@ import {
 import { createProjectBotsServer, type BotRecordDto } from "../server";
 import { projectBotHash, projectBotIdForPath } from "../lib/bot-file";
 import { COMPACT_TRIGGER_CHARS } from "../lib/dream-runner";
+import { sendFromThread } from "../lib/messaging";
 
 type Project = Awaited<ReturnType<BbPluginApi["sdk"]["projects"]["get"]>>;
 
@@ -1576,6 +1577,100 @@ describe("bb-project-bots server", () => {
     const prose = await host.harness.behavior.callAgentTool("message", { text: "FYI", supersedes: [third.id] }, { threadId: "thr_asker", projectId: alpha.id });
     expect(JSON.stringify(prose)).toContain("supersedes");
     expect(await stateOf(third.id)).toBe("open");
+  });
+
+  it("a bot message to a busy thread joins the sender's own queued message at the tail, else queues anew", async () => {
+    const { alpha, threads, host, sendMock } = await setup();
+    threads.set("thr_busy", makeThreadResponse({ id: "thr_busy", projectId: alpha.id }));
+    threads.set("thr_sender", makeThreadResponse({ id: "thr_sender", projectId: alpha.id }));
+    const row = (id: string, senderThreadId: string | null, state = "queued", editable = true) => ({
+      id,
+      threadId: "thr_busy",
+      senderThreadId,
+      state,
+      editable,
+      initiator: "agent",
+      systemNotice: null as { kind: string } | null,
+      payload: { kind: "inline" },
+      updatedAt: 7,
+      content: [{ type: "text", text: `earlier from ${senderThreadId}`, mentions: [] }],
+    });
+    let queue: Array<ReturnType<typeof row>> = [];
+    host.harness.sdk.stub("threads.queuedMessages.list", async () => queue as never);
+    const updateMock = vi.fn(async (_args: { queuedMessageId: string; expectedUpdatedAt: number; input: Array<{ text: string; visibility?: string }> }) => ({}) as never);
+    host.harness.sdk.stub("threads.queuedMessages.update", updateMock as never);
+    const send = (text: string) =>
+      host.harness.behavior.callAgentTool("message", { to: "thr_busy", text }, { threadId: "thr_sender", projectId: alpha.id });
+
+    // Merged into the sender's row at the tail: the earlier text stays first, then the newer one
+    queue = [row("q_other", "thr_other"), row("q_mine", "thr_sender")];
+    await send("PR merged, ignore the earlier status.");
+    expect(sendMock).not.toHaveBeenCalled();
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    const merged = updateMock.mock.calls[0]![0];
+    expect(merged).toMatchObject({ queuedMessageId: "q_mine", expectedUpdatedAt: 7 });
+    const texts = merged.input.map((block) => block.text);
+    expect(texts[0]).toBe("earlier from thr_sender");
+    expect(texts.at(-1)).toContain("PR merged, ignore the earlier status.");
+
+    // Never merged past another sender's later row, into a row already being dispatched, or into a scheduled one
+    // nor into a row the host queued under the sender's name (a notice, a retry)
+    const tails = [
+      [row("q_mine", "thr_sender"), row("q_other", "thr_other")],
+      [row("q_mine", "thr_sender", "claimed")],
+      [row("q_mine", "thr_sender", "scheduled")],
+      [row("q_mine", "thr_sender", "queued", false)],
+      [{ ...row("q_note", "thr_sender"), initiator: "system", systemNotice: { kind: "child-needs-attention" } }],
+      [{ ...row("q_retry", "thr_sender"), payload: { kind: "retry" } }],
+    ];
+    for (const tail of tails) {
+      queue = tail;
+      await send("Next status.");
+    }
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    expect(sendMock).toHaveBeenCalledTimes(tails.length);
+
+    // A failed merge sends the message on its own instead of losing it
+    queue = [row("q_mine", "thr_sender")];
+    updateMock.mockRejectedValueOnce(new Error("row changed"));
+    await send("Final status.");
+    expect(sendMock).toHaveBeenCalledTimes(tails.length + 1);
+    expect(JSON.stringify(sendMock.mock.calls.at(-1))).toContain("Final status.");
+
+    // A merge the host applied before its reply was lost is not delivered a second time
+    queue = [row("q_mine", "thr_sender")];
+    updateMock.mockImplementationOnce(async ({ input }) => {
+      queue = [{ ...row("q_mine", "thr_sender"), content: input as never }];
+      throw new Error("timed out");
+    });
+    await send("After timeout.");
+    expect(sendMock).toHaveBeenCalledTimes(tails.length + 1);
+  });
+
+  it("a merged queued message keeps one copy of an agent-only note the sender repeats", async () => {
+    const note = { type: "text" as const, text: "Report back to thr_chief.", mentions: [], visibility: "agent-only" as const };
+    const update = vi.fn(async () => ({}));
+    const send = vi.fn(async () => ({}));
+    const bb = {
+      sdk: {
+        threads: {
+          queuedMessages: {
+            // As the host stores it: other key order, a field the plugin did not send
+            list: async () => [
+              { id: "q1", state: "queued", editable: true, senderThreadId: "thr_chief", initiator: "agent", systemNotice: null, payload: { kind: "inline" }, updatedAt: 3, content: [{ type: "text", text: "Status A", mentions: [] }, { visibility: "agent-only", mentions: [], text: note.text, type: "text", name: null }] },
+            ],
+            update,
+          },
+          send,
+        },
+      },
+      log: { warn: vi.fn() },
+    } as unknown as BbPluginApi;
+    await sendFromThread(bb, { threadId: "thr_w", senderThreadId: "thr_chief", input: [{ type: "text", text: "Status B", mentions: [] }, note] });
+    expect(send).not.toHaveBeenCalled();
+    const input = (update.mock.calls[0] as unknown as [{ input: Array<{ text: string }> }])[0].input;
+    expect(input.map((block) => block.text).filter((text) => text === note.text)).toHaveLength(1);
+    expect(input.at(-1)!.text).toBe("Status B");
   });
 
   async function setupAskedQuestion() {

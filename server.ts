@@ -33,6 +33,7 @@ import {
   boundOwner,
   resolveUnaffiliatedOwner,
   sendBotMessage,
+  sendFromThread,
   START_MARKER,
 } from "./lib/messaging";
 
@@ -897,7 +898,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           ? `Your current role as the **${record.name}** Special thread follows. It replaces any earlier role text in this conversation:\n\n${record.rolePrompt}`
           : `Your role prompt as the **${record.name}** Special thread was removed. Disregard any earlier role text in this conversation.`;
         try {
-          await bb.sdk.threads.send({ threadId: record.threadId, input: [{ type: "text", text, mentions: [] }], mode: "queue-if-active", senderThreadId });
+          await sendFromThread(bb, { threadId: record.threadId, input: [{ type: "text", text, mentions: [] }], senderThreadId });
         } catch (error) {
           // The role is saved, so a retry sees no change; the caller must deliver it.
           throw new Error(`Saved the role of "${record.name}", but could not tell ${record.threadId} (${error instanceof Error ? error.message : String(error)}). Send it the new role with message.`);

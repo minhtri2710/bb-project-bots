@@ -508,6 +508,75 @@ export function frameBotMessage(
   ].join("\n");
 }
 
+type SendInput = Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0]["input"];
+type UpdateInput = NonNullable<Parameters<BbPluginApi["sdk"]["threads"]["queuedMessages"]["update"]>[0]["input"]>;
+
+const MERGED_NOTE = {
+  type: "text" as const,
+  text: "A newer message from the same sender follows. It was queued while this thread was busy and supersedes the text above where they conflict.",
+  mentions: [],
+  visibility: "agent-only" as const,
+};
+
+// One thread's message to another. When the target is busy and the last row in its queue is the sender's own
+// message still waiting there, the new input is appended to that row, so the target reads both in one turn
+// instead of answering the older status first. Rows of other senders, rows already being dispatched and
+// scheduled rows are never touched. If the merge fails, the message is queued on its own as before.
+export async function sendFromThread(
+  bb: BbPluginApi,
+  args: { threadId: string; senderThreadId?: string; input: SendInput },
+): Promise<void> {
+  const { threadId, senderThreadId, input } = args;
+  if (senderThreadId) {
+    let merge: { rowId: string; content: UpdateInput } | null = null;
+    try {
+      const tail = (await bb.sdk.threads.queuedMessages.list({ threadId })).at(-1);
+      // Only a plain message the sender queued: never a host notice or a retry row that names the same sender.
+      if (
+        tail &&
+        tail.state === "queued" &&
+        tail.editable &&
+        tail.senderThreadId === senderThreadId &&
+        tail.initiator === "agent" &&
+        tail.systemNotice == null &&
+        tail.payload.kind === "inline"
+      ) {
+        const earlier = tail.content as UpdateInput;
+        const seen = new Set(earlier.map(blockKey));
+        // The report-back note repeats on every message from a coordinator; keep one copy.
+        const added = (input as UpdateInput).filter((block) => !(block.type === "text" && block.visibility === "agent-only" && seen.has(blockKey(block))));
+        merge = { rowId: tail.id, content: [...earlier, MERGED_NOTE, ...added] };
+        await bb.sdk.threads.queuedMessages.update({ threadId, queuedMessageId: tail.id, expectedUpdatedAt: tail.updatedAt, input: merge.content });
+        return;
+      }
+    } catch (error) {
+      // A failed queue read tried no merge: the send below meets the same host and reports its error.
+      if (merge) {
+        // An update can fail after the host applied it (a lost response): look before queuing a second copy.
+        if (await holdsMerge(bb, threadId, merge)) return;
+        bb.log.warn(`Could not merge into the queued message of ${threadId}; queuing it on its own: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+  await bb.sdk.threads.send({ threadId, input, mode: "queue-if-active", senderThreadId });
+}
+
+// Compared on what the reader sees, not on how the host serializes a stored block.
+function blockKey(block: UpdateInput[number]): string {
+  return JSON.stringify([block.type, "text" in block ? block.text : null, block.visibility ?? null]);
+}
+
+// Whether the queued row already holds the merged content. A failed read counts as no: a duplicate beats a lost message.
+async function holdsMerge(bb: BbPluginApi, threadId: string, merge: { rowId: string; content: UpdateInput }): Promise<boolean> {
+  try {
+    const row = (await bb.sdk.threads.queuedMessages.list({ threadId })).find((queued) => queued.id === merge.rowId);
+    const stored = (row?.content ?? []) as UpdateInput;
+    return stored.length === merge.content.length && stored.every((block, i) => blockKey(block) === blockKey(merge.content[i]!));
+  } catch {
+    return false;
+  }
+}
+
 export async function sendBotMessage(
   bb: BbPluginApi,
   store: BotStore,
@@ -552,12 +621,7 @@ export async function sendBotMessage(
     if (!owner || owner.bot.id !== targetBot.id) {
       throw new Error(`Thread ${params.threadId} does not belong to bot ${targetBot.name} (${targetBot.id}).`);
     }
-    await bb.sdk.threads.send({
-      threadId: params.threadId,
-      input,
-      mode: "queue-if-active",
-      senderThreadId: params.senderThreadId,
-    });
+    await sendFromThread(bb, { threadId: params.threadId, input, senderThreadId: params.senderThreadId });
     return delivered(params.threadId, false);
   }
 
@@ -566,12 +630,7 @@ export async function sendBotMessage(
     const specialThreadIds = new Set(store.allSpecialThreads().map((s) => s.threadId));
     const threadId = routingThread(store, targetBot.id, await listBotThreads(bb, store, resolvedTarget, publish), specialThreadIds);
     if (threadId) {
-      await bb.sdk.threads.send({
-        threadId,
-        input,
-        mode: "queue-if-active",
-        senderThreadId: params.senderThreadId,
-      });
+      await sendFromThread(bb, { threadId, input, senderThreadId: params.senderThreadId });
       return delivered(threadId, false);
     }
   }
