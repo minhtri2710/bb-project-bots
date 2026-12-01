@@ -120,6 +120,7 @@ async function setup() {
           return t;
         },
         conversationOutline: async ({ threadId }) => outlines.get(threadId) ?? { items: [], maxSeq: 0 },
+        defaultExecutionOptions: async () => null,
         queue: {
           list: async () => [...queuedByThread.values()].flat() as never,
         },
@@ -875,6 +876,27 @@ describe("bb-project-bots server", () => {
     expect(inspectRes.totalQueuedFollowUps).toBe(1);
     expect(inspectRes.threads[0]!.queuedFollowUps[0]!.text).toBe("Also add unit tests after feature X");
     expect(inspectRes.threads[0]!.queuedFollowUps[0]!.state).toBe("queued");
+
+    // Each thread's next-turn model as configured now, not as the last turn ran; a failed read says so
+    const nextTurnOf = async () =>
+      (
+        JSON.parse(String(await host.harness.behavior.callAgentTool("inspect_bot", { target: "Alpha App" }, { threadId: "thr_coord", projectId: personal.id }))) as {
+          threads: Array<{ nextTurn: unknown }>;
+        }
+      ).threads[0]!.nextTurn;
+    host.harness.sdk.stub("threads.defaultExecutionOptions", (async ({ threadId }: { threadId: string }) =>
+      threadId === "thr_alpha_busy"
+        ? { model: "claude-code/claude-sonnet-5-5", reasoningLevel: "high", permissionMode: "auto", serviceTier: "default", source: "client/turn/start" }
+        : null) as never);
+    expect(await nextTurnOf()).toEqual({ model: "claude-code/claude-sonnet-5-5", reasoningLevel: "high", permissionMode: "auto", source: "client/turn/start" });
+    host.harness.sdk.stub("threads.defaultExecutionOptions", (async () => {
+      throw new Error("host unavailable");
+    }) as never);
+    expect(await nextTurnOf()).toEqual({ error: "host unavailable" });
+    host.harness.sdk.stub("threads.defaultExecutionOptions", (() => {
+      throw new TypeError("defaultExecutionOptions is not a function");
+    }) as never);
+    expect(await nextTurnOf()).toEqual({ error: "defaultExecutionOptions is not a function" });
   });
 
   async function setupCoordinatorThread(ctx: Awaited<ReturnType<typeof setup>>) {

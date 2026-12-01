@@ -508,7 +508,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
     bb.agents.registerTool({
       name: "inspect_bot",
       description:
-        "Inspect another bot's active/recent threads, recent conversation turns, AND all queued follow-up messages so you have full context and avoid redundant re-steering.",
+        "Inspect another bot's active/recent threads, recent conversation turns, AND all queued follow-up messages so you have full context and avoid redundant re-steering. Each thread's nextTurn shows the model and reasoning level the thread is configured with now; a queued follow-up carries its own model and runs with that.",
       parameters: inspectBotToolSchema,
       execute: async (input) => {
         const result = await inspectBot(bb, store, input.target, publish, input.threadLimit ?? 5);

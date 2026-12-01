@@ -36,6 +36,9 @@ export type InspectedBotThread = {
   updatedAt: number;
   recentTurns: Array<{ role: "user" | "assistant"; preview: string }>;
   queuedFollowUps: QueuedFollowUpSummary[];
+  // The thread's configured execution defaults, read now (a changed model shows before any turn runs); null
+  // when BB has resolved none yet. A queued follow-up keeps the options it was queued with.
+  nextTurn: { model: string; reasoningLevel: string; permissionMode: string; source: string } | { error: string } | null;
 };
 
 export type InspectedBot = {
@@ -391,9 +394,20 @@ export async function inspectBot(
 
   const inspectedThreads: InspectedBotThread[] = await Promise.all(
     matching.map(async (thread) => {
-      const [outline, queued] = await Promise.all([
+      const [outline, queued, nextTurn] = await Promise.all([
         bb.sdk.threads.conversationOutline({ threadId: thread.id }).catch(() => null),
         bb.sdk.threads.queuedMessages.list({ threadId: thread.id }).catch(() => []),
+        // Through Promise.resolve: a host without this method throws synchronously, which must land in { error } too.
+        Promise.resolve().then(() => bb.sdk.threads.defaultExecutionOptions({ threadId: thread.id })).then(
+          (options) =>
+            options && {
+              model: options.model,
+              reasoningLevel: options.reasoningLevel,
+              permissionMode: options.permissionMode,
+              source: options.source,
+            },
+          (error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
+        ),
       ]);
       const recentTurns = (outline?.items ?? []).slice(-6).map((item) => ({
         role: item.role,
@@ -417,6 +431,7 @@ export async function inspectBot(
         updatedAt: thread.updatedAt,
         recentTurns,
         queuedFollowUps,
+        nextTurn,
       };
     }),
   );
