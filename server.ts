@@ -35,6 +35,8 @@ import {
   sendBotMessage,
   sendFromThread,
   START_MARKER,
+  existingThreadIds,
+  archivedThreadIds,
 } from "./lib/messaging";
 
 export { rpcContract, avatarSchema } from "./contract";
@@ -325,7 +327,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
         if (input.action === "remove") {
           if (!existing) throw new Error(`Thread "${input.threadId}" is not a Special thread.`);
           authorize(existing.botId);
-          demoteSpecialThread(existing.threadId);
+          await demoteSpecialThread(existing.threadId, ctx.threadId);
           return JSON.stringify({ threadId: existing.threadId, removed: true });
         }
 
@@ -887,24 +889,25 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           `Thread "${input.threadId}" belongs to bot "${resolved.bot.name}" (${resolved.bot.id}), not "${input.botId}".`,
         );
       }
-      const previousRole = store.getSpecialThread(input.threadId)?.rolePrompt;
+      const previous = store.getSpecialThread(input.threadId);
       const { record } = store.setSpecialThread({
         ...input,
         botId: resolved.bot.id,
       });
       publish();
-      // A running session keeps the instructions it started with, so the thread hears a role change as a message.
-      if (record.rolePrompt !== previousRole && senderThreadId !== record.threadId) {
-        const text = record.rolePrompt
-          ? `Your current role as the **${record.name}** Special thread follows. It replaces any earlier role text in this conversation:\n\n${record.rolePrompt}`
-          : `Your role prompt as the **${record.name}** Special thread was removed. Disregard any earlier role text in this conversation.`;
-        try {
-          await sendFromThread(bb, { threadId: record.threadId, input: [{ type: "text", text, mentions: [] }], senderThreadId });
-        } catch (error) {
-          // The role is saved, so a retry sees no change; the caller must deliver it.
-          throw new Error(`Saved the role of "${record.name}", but could not tell ${record.threadId} (${error instanceof Error ? error.message : String(error)}). Send it the new role with message.`);
-        }
-      }
+      const notice = [
+        ...(!previous || previous.name !== record.name
+          ? [`You are now the **${record.name}** Special thread${previous ? `, renamed from **${previous.name}**` : ""}. This bot's other threads reach you with \`message({ to: "${record.name}" })\`; other bots use your thread ID.`]
+          : []),
+        ...(record.rolePrompt !== previous?.rolePrompt
+          ? [
+              record.rolePrompt
+                ? `Your current role as the **${record.name}** Special thread follows. It replaces any earlier role text in this conversation:\n\n${record.rolePrompt}`
+                : `Your role prompt as the **${record.name}** Special thread was removed. Disregard any earlier role text in this conversation.`,
+            ]
+          : []),
+      ];
+      if (notice.length > 0) await tellSpecialThread(record.threadId, notice.join("\n\n"), senderThreadId, `the changes to "${record.name}"`);
       return record;
     }
 
@@ -954,9 +957,35 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       return { threadId: thread.id, special: record };
     }
 
-    function demoteSpecialThread(threadId: string) {
-      store.removeSpecialThread(threadId);
+    async function demoteSpecialThread(threadId: string, senderThreadId?: string) {
+      const record = store.getSpecialThread(threadId);
+      if (!record) return;
+      // Read before removing, so a failed read changes nothing. An archived or deleted thread has no session to tell.
+      const live = (await existingThreadIds(bb, [threadId])).has(threadId) && !(await archivedThreadIds(bb, [threadId])).has(threadId);
+      if (!store.removeSpecialThread(threadId)) return;
+      // removeSpecialThread routes to a demoted thread the user is on; an archived one is no place to route.
+      if (!live) store.forgetRoutingTo([threadId]);
       publish();
+      if (!live) return;
+      await tellSpecialThread(
+        threadId,
+        `You are no longer the **${record.name}** Special thread. Disregard any earlier role text in this conversation; you are a regular thread of this bot again.`,
+        senderThreadId,
+        `the removal of "${record.name}"`,
+      );
+    }
+
+    // A running session keeps the instructions it started with, so a Special thread hears changes to its
+    // name and role as a message. Not when it made the change itself.
+    async function tellSpecialThread(threadId: string, text: string, senderThreadId: string | undefined, saved: string) {
+      if (senderThreadId === threadId) return;
+      try {
+        await sendFromThread(bb, { threadId, input: [{ type: "text", text, mentions: [] }], senderThreadId });
+      } catch (error) {
+        // The change is saved, so a retry sees nothing to tell; the caller must deliver it.
+        const hint = senderThreadId ? " Tell it with message." : "";
+        throw new Error(`Saved ${saved}, but could not tell ${threadId} (${error instanceof Error ? error.message : String(error)}).${hint}`);
+      }
     }
 
     // RPC handlers for the sidebar app
@@ -1021,7 +1050,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       special_thread_create: (input) => createSpecialThread(input),
 
       special_thread_remove: async ({ threadId }) => {
-        demoteSpecialThread(threadId);
+        await demoteSpecialThread(threadId);
         return { ok: true as const };
       },
 

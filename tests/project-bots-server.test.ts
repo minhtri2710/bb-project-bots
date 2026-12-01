@@ -1171,12 +1171,25 @@ describe("bb-project-bots server", () => {
     expect(JSON.stringify(roleUpdates()[2]!.input)).not.toContain("push without --subject");
     // A failed notice is reported, not swallowed: the role is saved, so a retry would send nothing
     sendMock.mockRejectedValueOnce(new Error("host down"));
-    await expect(host.harness.behavior.callRpc("special_thread_set", { ...landerFields, rolePrompt: "Land first." })).rejects.toThrow(/could not tell thr_lander/);
+    const failed = await host.harness.behavior.callRpc("special_thread_set", { ...landerFields, rolePrompt: "Land first." }).then(
+      () => "",
+      (error: Error) => error.message,
+    );
+    expect(failed).toContain("could not tell thr_lander");
+    // The sidebar's user gets no hint about an agent tool
+    expect(failed).not.toContain("Tell it with message");
     await host.harness.behavior.callRpc("special_thread_set", {
       ...landerFields,
       color: "#f59e0b",
       rolePrompt: "You are the Lander responsible for merging worktrees into main and pushing.",
     });
+    const updatesBeforeRename = roleUpdates().length;
+    // A rename reaches the live session too: other threads now address it by the new name
+    await host.harness.behavior.callRpc("special_thread_set", { ...landerFields, name: "Merger", color: "#f59e0b", rolePrompt: "You are the Lander responsible for merging worktrees into main and pushing." });
+    expect(roleUpdates()).toHaveLength(updatesBeforeRename + 1);
+    expect(JSON.stringify(roleUpdates().at(-1)!.input)).toContain('to: \\"Merger\\"');
+    expect(JSON.stringify(roleUpdates().at(-1)!.input)).not.toContain("merging worktrees");
+    await host.harness.behavior.callRpc("special_thread_set", { ...landerFields, color: "#f59e0b", rolePrompt: "You are the Lander responsible for merging worktrees into main and pushing." });
     sendMock.mockClear();
 
     // sidebar_state reflects special thread and puts newly promoted special thread at top of threadOrder
@@ -1233,8 +1246,11 @@ describe("bb-project-bots server", () => {
     expect(delivered.threadId).toBe("thr_lander");
     expect(sendMock).toHaveBeenCalledTimes(1);
 
-    // Demoting removes the injected instruction
+    // Demoting removes the injected instruction, and the live Lander session is told its role ended
     await host.harness.behavior.callRpc("special_thread_remove", { threadId: "thr_lander" });
+    expect(sendMock).toHaveBeenCalledTimes(2);
+    expect(sendMock.mock.calls.at(-1)).toEqual([expect.objectContaining({ threadId: "thr_lander", mode: "queue-if-active" })]);
+    expect(JSON.stringify(sendMock.mock.calls.at(-1))).toContain("no longer the **Lander** Special thread");
     const workerAfter = await host.harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({
         thread: { id: "thr_worker" },
@@ -1301,6 +1317,10 @@ describe("bb-project-bots server", () => {
       icon: "merge",
       instruction: "Message Lander to merge.",
     });
+    // A running thread promoted without a role prompt still learns its Special name
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(sendMock.mock.calls[0])).toContain('You are now the **Lander** Special thread. This bot\'s other threads reach you with');
+    sendMock.mockClear();
     // Lander is both the newest and the last-viewed thread of the bot
     await host.harness.behavior.callRpc("conversation_viewed", { threadId: "thr_lander" });
 
@@ -1338,6 +1358,7 @@ describe("bb-project-bots server", () => {
       icon: "merge",
       instruction: "Message Lander to merge.",
     });
+    sendMock.mockClear();
     const toAlpha = async () =>
       (JSON.parse(
         String(await host.harness.behavior.callAgentTool("message", { to: alphaBotId, text: "Status?" }, { threadId: "thr_beta", projectId: beta.id })),
@@ -1892,6 +1913,7 @@ describe("bb-project-bots server", () => {
     await call({ action: "set", threadId: "thr_alpha_2", rolePrompt: "Deploy only signed builds." }, { threadId: "thr_alpha_2", projectId: alpha.id });
     expect(sendMock).toHaveBeenCalledTimes(1);
     expect(JSON.parse(String(await call({ action: "remove", threadId: "thr_beta" }, asChief)))).toEqual({ threadId: "thr_beta", removed: true });
+    expect(sendMock).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: "thr_beta", senderThreadId: chiefThread.threadId }));
 
     const state = (await host.harness.behavior.callRpc("sidebar_state", null)) as { specialThreads: Array<{ threadId: string }> };
     expect(state.specialThreads.map((s) => s.threadId).sort()).toEqual([created.threadId, "thr_alpha_2"].sort());
@@ -2065,7 +2087,7 @@ describe("bb-project-bots server", () => {
   });
 
   it("forgets a bot's routing thread once it is archived, on the event or in reconcile", async () => {
-    const { alpha, beta, threads, host, rootDir } = await setup();
+    const { alpha, beta, threads, host, rootDir, sendMock } = await setup();
     const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;
     const betaBotId = `projbot_${projectBotHash("/work/beta")}`;
     threads.set("thr_alpha_old", makeThreadResponse({ id: "thr_alpha_old", projectId: alpha.id }));
@@ -2094,6 +2116,18 @@ describe("bb-project-bots server", () => {
     const refused = await host.harness.behavior.callAgentTool("message", { to: "Lander", text: "Merge?" }, { threadId: "thr_alpha_worker", projectId: alpha.id });
     expect(JSON.stringify(refused)).toContain("has been demoted");
     expect(routing()).toEqual({});
+
+    // Removing a Special thread archived behind the plugin's back sends it nothing
+    threads.set("thr_reviewer", makeThreadResponse({ id: "thr_reviewer", projectId: alpha.id }));
+    await host.harness.behavior.callRpc("special_thread_set", { threadId: "thr_reviewer", botId: alphaBotId, name: "Reviewer", icon: "shield", instruction: "Review." });
+    threads.set("thr_reviewer", makeThreadResponse({ id: "thr_reviewer", projectId: alpha.id, archivedAt: 8 }));
+    sendMock.mockClear();
+    await host.harness.behavior.callRpc("conversation_viewed", { threadId: "thr_reviewer" });
+    await host.harness.behavior.callRpc("special_thread_remove", { threadId: "thr_reviewer" });
+    expect(sendMock).not.toHaveBeenCalled();
+    expect(routing()).toEqual({});
+    const specials = (await host.harness.behavior.callRpc("sidebar_state", null)) as { specialThreads: unknown[] };
+    expect(specials.specialThreads).toEqual([]);
   });
 
   it("skips a scheduled lifecycle sweep while the previous one is still running", async () => {
