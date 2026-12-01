@@ -428,7 +428,7 @@ export function createInboxService(
       const msg = rowToMessage(row);
       return `- message #${msg.id}: ${gist(msg)} (asked ${formatAgo(msg.createdAt, now, { ago: true })})`;
     });
-    return `Open Inbox questions to the user in this thread (unanswered until they answer or dismiss them; call \`dismiss_message({ messageId })\` when one no longer needs an answer):\n${lines.join("\n")}`;
+    return `Open Inbox questions to the user in this thread (unanswered until they answer or dismiss them; call \`dismiss_message({ messageId })\` when one no longer needs an answer, or pass \`supersedes\` to a card that replaces them). A running session keeps this list from its start; a new card's \`openCards\` result is current:\n${lines.join("\n")}`;
   }
 
   async function answerMessage(
@@ -513,28 +513,28 @@ export function createInboxService(
     for (const signal of dismissed) bb.realtime.publish(INBOX_REALTIME_CHANNEL, { kind: "dismissed", ...signal });
   }
 
-  // ownerThreadId restricts dismissal to questions asked by that thread (agent callers).
-  function dismissMessage(messageId: number, ownerThreadId?: string): InboxMessage {
+  // Runs inside the caller's transaction. ownerThreadId restricts dismissal to questions asked by that thread (agent callers).
+  function dismissRow(messageId: number, ownerThreadId?: string): InboxMessage {
     const now = Date.now();
-    const tx = db.transaction(() => {
-      const existing = getByIdStmt.get(messageId) as DbRow | undefined;
-      if (existing && ownerThreadId !== undefined && existing.thread_id !== ownerThreadId) {
-        throw new Error(`Message #${messageId} was not asked by this thread; only its own thread can dismiss it.`);
-      }
-      if (!existing || existing.state !== "open") {
-        throw new Error(NOT_OPEN);
-      }
-      // The user may dismiss while an answer is sent, the way out of a send that does not settle.
-      if (ownerThreadId !== undefined && delivering.has(messageId)) throw new Error(BEING_DELIVERED);
-      const res = updateDismissStmt.run(now, messageId);
-      if (res.changes !== 1) {
-        throw new Error(NOT_OPEN);
-      }
-      const updated = getByIdStmt.get(messageId) as DbRow;
-      return rowToMessage(updated);
-    });
+    const existing = getByIdStmt.get(messageId) as DbRow | undefined;
+    if (existing && ownerThreadId !== undefined && existing.thread_id !== ownerThreadId) {
+      throw new Error(`Message #${messageId} was not asked by this thread; only its own thread can dismiss it.`);
+    }
+    if (!existing || existing.state !== "open") {
+      throw new Error(NOT_OPEN);
+    }
+    // The user may dismiss while an answer is sent, the way out of a send that does not settle.
+    if (ownerThreadId !== undefined && delivering.has(messageId)) throw new Error(BEING_DELIVERED);
+    const res = updateDismissStmt.run(now, messageId);
+    if (res.changes !== 1) {
+      throw new Error(NOT_OPEN);
+    }
+    const updated = getByIdStmt.get(messageId) as DbRow;
+    return rowToMessage(updated);
+  }
 
-    const updated = tx();
+  function dismissMessage(messageId: number, ownerThreadId?: string): InboxMessage {
+    const updated = db.transaction(() => dismissRow(messageId, ownerThreadId))();
 
     bb.realtime.publish(INBOX_REALTIME_CHANNEL, {
       kind: "dismissed",
@@ -566,6 +566,9 @@ export function createInboxService(
 
     const to = (input.to ?? "user").trim();
     if (!to) return errorResult("to must be non-empty when provided");
+    if (input.supersedes !== undefined && input.query === undefined) {
+      return errorResult("supersedes needs query: it dismisses this thread's earlier cards that the new card replaces.");
+    }
 
     // 1. User recipient (default)
     if (to === "user") {
@@ -616,33 +619,58 @@ export function createInboxService(
         );
       }
 
-      const info = insertStmt.run({
-        threadId: ctx.threadId,
-        turnId: meta.turnId,
-        text,
-        questionsJson: JSON.stringify(normalizedQuery),
-        createdAt,
-        botId: meta.bot?.id ?? null,
-        botName: meta.bot?.name ?? null,
-        botRole: meta.bot?.role ?? null,
-        botColor: meta.bot?.color ?? null,
-        botKind: meta.bot?.kind ?? null,
-        threadTitle: meta.threadTitle,
-        projectId: meta.projectId,
-        projectName: meta.projectName,
-      });
+      // The card and the dismissals it supersedes land together, or neither does.
+      let id: number;
+      let dismissed: number[];
+      try {
+        [id, dismissed] = db.transaction((): [number, number[]] => {
+          const replaced = [...new Set(input.supersedes ?? [])].map((messageId) => {
+            try {
+              return dismissRow(messageId, ctx.threadId).id;
+            } catch (error) {
+              throw new Error(`supersedes #${messageId}: ${error instanceof Error ? error.message : String(error)}. No card was created.`);
+            }
+          });
+          const info = insertStmt.run({
+            threadId: ctx.threadId,
+            turnId: meta.turnId,
+            text,
+            questionsJson: JSON.stringify(normalizedQuery),
+            createdAt,
+            botId: meta.bot?.id ?? null,
+            botName: meta.bot?.name ?? null,
+            botRole: meta.bot?.role ?? null,
+            botColor: meta.bot?.color ?? null,
+            botKind: meta.bot?.kind ?? null,
+            threadTitle: meta.threadTitle,
+            projectId: meta.projectId,
+            projectName: meta.projectName,
+          });
+          return [Number(info.lastInsertRowid), replaced];
+        })();
+      } catch (error) {
+        return errorResult(error instanceof Error ? error.message : String(error));
+      }
 
-      const id = Number(info.lastInsertRowid);
-
+      for (const messageId of dismissed) {
+        bb.realtime.publish(INBOX_REALTIME_CHANNEL, { kind: "dismissed", messageId, threadId: ctx.threadId });
+      }
       bb.realtime.publish(INBOX_REALTIME_CHANNEL, {
         kind: "created",
         messageId: id,
         threadId: ctx.threadId,
       });
 
+      // Live, unlike the open-card list in this thread's instructions, which a running session never refreshes.
+      const openCards = (listOpenByThreadStmt.all(ctx.threadId) as DbRow[])
+        .filter((row) => !delivering.has(row.id))
+        .map((row) => ({ id: row.id, gist: gist(rowToMessage(row)) }));
+
       return JSON.stringify({
         id,
         mode: "inbox",
+        openCards,
+        ...(dismissed.length > 0 ? { dismissed } : {}),
         previewDirective: `::inbox-message{id="${id}"}`,
         instruction: `Queued in the user's Inbox awaiting decision. Emit ::inbox-message{id="${id}"} once on its own line in your reply (not in backticks or a code fence, and do not repeat the message text or options) so the interactive decision card renders in chat. End your turn if you need their answer before continuing.`,
       });

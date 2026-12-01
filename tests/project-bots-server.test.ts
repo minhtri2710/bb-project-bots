@@ -1540,6 +1540,44 @@ describe("bb-project-bots server", () => {
     expect(JSON.stringify(again)).toContain("no longer open");
   });
 
+  it("a new Inbox card lists the thread's live open cards and dismisses the cards it supersedes", async () => {
+    const { alpha, threads, host } = await setup();
+    threads.set("thr_asker", makeThreadResponse({ id: "thr_asker", projectId: alpha.id }));
+    threads.set("thr_other", makeThreadResponse({ id: "thr_other", projectId: alpha.id }));
+    host.harness.sdk.stub("threads.timeline", async () => ({ items: [] }) as never);
+    const ask = async (threadId: string, title: string, supersedes?: number[]) => {
+      const result = await host.harness.behavior.callAgentTool(
+        "message",
+        { text: `**${title}**`, query: [{ text: `${title}?`, kind: "confirm" }], ...(supersedes ? { supersedes } : {}) },
+        { threadId, projectId: alpha.id },
+      );
+      return typeof result === "string" ? (JSON.parse(result) as { id: number; openCards: Array<{ id: number }>; dismissed?: number[] }) : result;
+    };
+    const stateOf = async (messageId: number) =>
+      ((await host.harness.behavior.callRpc("get_message", { messageId })) as { message: { state: string } }).message.state;
+
+    const first = (await ask("thr_asker", "Push a")) as { id: number };
+    const second = (await ask("thr_asker", "Push b")) as { id: number; openCards: Array<{ id: number }> };
+    expect(second.openCards.map((card) => card.id)).toEqual([first.id, second.id]);
+    const foreign = (await ask("thr_other", "Other")) as { id: number };
+
+    // Superseding a card another thread asked refuses the whole call: no new card, nothing dismissed
+    expect(JSON.stringify(await ask("thr_asker", "Push c", [first.id, foreign.id]))).toContain(`supersedes #${foreign.id}`);
+    expect(await stateOf(first.id)).toBe("open");
+    const listed = (await host.harness.behavior.callRpc("inbox_list", {})) as { open: Array<{ id: number }> };
+    expect(listed.open).toHaveLength(3);
+
+    const third = (await ask("thr_asker", "Push c", [first.id, second.id, first.id])) as { id: number; openCards: Array<{ id: number }>; dismissed: number[] };
+    expect(third.dismissed).toEqual([first.id, second.id]);
+    expect(third.openCards.map((card) => card.id)).toEqual([third.id]);
+    expect([await stateOf(first.id), await stateOf(second.id), await stateOf(foreign.id)]).toEqual(["dismissed", "dismissed", "open"]);
+
+    // supersedes belongs to a card: prose to the user cannot dismiss cards
+    const prose = await host.harness.behavior.callAgentTool("message", { text: "FYI", supersedes: [third.id] }, { threadId: "thr_asker", projectId: alpha.id });
+    expect(JSON.stringify(prose)).toContain("supersedes");
+    expect(await stateOf(third.id)).toBe("open");
+  });
+
   async function setupAskedQuestion() {
     const ctx = await setup();
     ctx.threads.set("thr_asker", makeThreadResponse({ id: "thr_asker", projectId: ctx.alpha.id }));

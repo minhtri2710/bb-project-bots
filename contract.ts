@@ -235,6 +235,12 @@ export const messageToolSchema = z.object({
     .describe(
       'With to="user", optional structured decisions/clarifications to get answered in the Inbox and inline in the thread: choice (one option), multi (any), confirm (yes/no), text (typed), scale (min–max with end labels). The card adds "Something else…" and a note field itself. Omit query for normal chat prose (skips Inbox).',
     ),
+  supersedes: z
+    .array(z.number().int().positive())
+    .optional()
+    .describe(
+      "With query, IDs of this thread's own open cards that the new card replaces; they are dismissed together with the new card's creation. The result's openCards lists this thread's open cards now.",
+    ),
 });
 export type MessageToolInput = z.infer<typeof messageToolSchema>;
 
