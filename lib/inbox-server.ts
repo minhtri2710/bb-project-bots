@@ -209,20 +209,18 @@ export function createInboxService(
 
   const lastMetaRefreshByThread = new Map<string, number>();
 
+  // Throws when a read fails, so a message to another thread never goes out unattributed or skips its
+  // report-back rule. Card and prose labels call it best-effort (Promise.allSettled).
   async function resolveBotSummary(threadId: string): Promise<BotSummary | null> {
-    try {
-      const resolved = await resolveThreadBot(bb, store, threadId, publishSidebar);
-      if (!resolved) return null;
-      return {
-        id: resolved.bot.id,
-        name: resolved.bot.name,
-        role: resolved.bot.role ?? "",
-        ...(resolved.bot.avatar?.color ? { color: resolved.bot.avatar.color } : {}),
-        kind: resolved.bot.kind,
-      };
-    } catch {
-      return null;
-    }
+    const resolved = await resolveThreadBot(bb, store, threadId, publishSidebar);
+    if (!resolved) return null;
+    return {
+      id: resolved.bot.id,
+      name: resolved.bot.name,
+      role: resolved.bot.role ?? "",
+      ...(resolved.bot.avatar?.color ? { color: resolved.bot.avatar.color } : {}),
+      kind: resolved.bot.kind,
+    };
   }
 
   async function resolveThreadMeta(threadId: string) {

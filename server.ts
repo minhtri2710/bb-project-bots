@@ -35,6 +35,7 @@ import {
   sendBotMessage,
   sendFromThread,
   START_MARKER,
+  threadProjectId,
   existingThreadIds,
   archivedThreadIds,
 } from "./lib/messaging";
@@ -1104,10 +1105,10 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
           if (store.rememberViewed(unaffiliatedId, threadId)) publish();
           return { botId: unaffiliatedId, materializedNow: false };
         }
-        const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
-        if (!thread) return { botId: null, materializedNow: false };
+        const projectId = await threadProjectId(bb, threadId);
+        if (!projectId) return { botId: null, materializedNow: false };
         const projects = await listStandardProjects(bb);
-        const project = projects.find((p) => p.id === thread.projectId);
+        const project = projects.find((p) => p.id === projectId);
         if (!project) return { botId: null, materializedNow: false };
         const { bot, created } = store.ensureProjectBot(project);
         const remembered = store.rememberViewed(bot.id, threadId);

@@ -485,6 +485,35 @@ describe("bb-project-bots server", () => {
     expect(dream2.processedConversations).toBe(0);
   });
 
+  it("a failed host read is an error, never a thread without a bot", async () => {
+    const { alpha, threads, listThreads, host, sendMock } = await setup();
+    const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;
+    threads.set("thr_alpha_1", makeThreadResponse({ id: "thr_alpha_1", projectId: alpha.id }));
+    threads.set("thr_target", makeThreadResponse({ id: "thr_target", projectId: alpha.id }));
+    const getThread = host.bb.sdk.threads.get;
+    // threads.get fails while listings work: the owner is still read, from the listing
+    host.harness.sdk.stub("threads.get", (async () => {
+      throw new Error("host unavailable");
+    }) as never);
+    const read = JSON.parse(
+      String(await host.harness.behavior.callAgentTool("update_memory_state", { action: "read" }, { threadId: "thr_alpha_1", projectId: alpha.id })),
+    ) as { botId: string };
+    expect(read.botId).toBe(alphaBotId);
+    expect(await host.harness.behavior.callRpc("conversation_viewed", { threadId: "thr_alpha_1" })).toMatchObject({ botId: alphaBotId });
+
+    // Listings fail: every reader says the host failed, and nothing is sent unattributed
+    host.harness.sdk.stub("threads.get", getThread as never);
+    host.harness.sdk.stub("threads.list", (async (args: Parameters<typeof listThreads>[0]) => {
+      if (args?.threadIds?.includes("thr_alpha_1")) throw new Error("host unavailable");
+      return listThreads(args);
+    }) as never);
+    await expect(host.harness.behavior.callAgentTool("update_memory_state", { action: "read" }, { threadId: "thr_alpha_1", projectId: alpha.id })).rejects.toThrow(/host unavailable/);
+    await expect(host.harness.behavior.callRpc("conversation_viewed", { threadId: "thr_alpha_1" })).rejects.toThrow(/host unavailable/);
+    const sent = await host.harness.behavior.callAgentTool("message", { to: "thr_target", text: "Status?" }, { threadId: "thr_alpha_1", projectId: alpha.id }).catch((error: Error) => error.message);
+    expect(JSON.stringify(sent)).toContain("host unavailable");
+    expect(sendMock).not.toHaveBeenCalled();
+  });
+
   it("refuses a compaction that adds an entry, and keeps the memory it replaced", async () => {
     const { alpha, threads, host, waitMock, rootDir } = await setup();
     const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;

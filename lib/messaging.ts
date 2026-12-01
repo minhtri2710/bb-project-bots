@@ -70,7 +70,7 @@ export async function getPersonalProjectId(bb: BbPluginApi): Promise<string> {
 
 type ThreadListArgs = NonNullable<Parameters<BbPluginApi["sdk"]["threads"]["list"]>[0]>;
 export type ThreadRow = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
-type ThreadLinks = { parentThreadId?: string | null; sourceThreadId?: string | null };
+type ThreadLinks = { parentThreadId?: string | null; sourceThreadId?: string | null; projectId?: string };
 
 const THREAD_PAGE_SIZE = 500;
 // shortcut: past MAX_THREAD_ROWS a listing fails closed; process page by page if a host gets there.
@@ -184,6 +184,12 @@ async function readLinks(bb: BbPluginApi, threadIds: readonly string[]): Promise
   return links;
 }
 
+// A thread's project, archived and hidden threads included; null when the thread is gone. Throws when a read
+// fails, so a host error never reads as a thread that belongs to no bot.
+export async function threadProjectId(bb: BbPluginApi, threadId: string): Promise<string | null> {
+  return (await readLinks(bb, [threadId])).get(threadId)?.projectId ?? null;
+}
+
 // The given threads that still exist, archived and hidden ones included. Throws when a read fails.
 export async function existingThreadIds(bb: BbPluginApi, threadIds: readonly string[]): Promise<Set<string>> {
   const existing = new Set<string>();
@@ -291,10 +297,10 @@ export async function resolveThreadBot(
     if (bot) return { kind: "unaffiliated", bot };
   }
 
-  const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
-  if (!thread) return null;
+  const projectId = await threadProjectId(bb, threadId);
+  if (!projectId) return null;
   const projects = await listStandardProjects(bb);
-  const project = projects.find((entry) => entry.id === thread.projectId);
+  const project = projects.find((entry) => entry.id === projectId);
   if (!project) return null;
   const bot = ensureProjectMaterialized ? store.ensureProjectBot(project).bot : store.readProjectBot(project);
   return { kind: "project", bot, project };
