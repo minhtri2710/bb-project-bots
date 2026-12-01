@@ -552,9 +552,14 @@ const MERGED_NOTE = {
 };
 
 // One thread's message to another. When the target is busy and the last row in its queue is the sender's own
-// message still waiting there, the new input is appended to that row, so the target reads both in one turn
-// instead of answering the older status first. Rows of other senders, rows already being dispatched and
-// scheduled rows are never touched. If the merge fails, the message is queued on its own as before.
+// message waiting for the running turn to end, the new input is appended to that row, so the target reads both
+// in one turn instead of answering the older status first. Any other row is left alone: other senders' rows,
+// rows being dispatched, and rows waiting on anything but the busy thread (a starting turn, the clock, a plugin
+// hold, an interaction, a stop, an offline host), whose handling on the host is unverified; the message is
+// then queued on its own as before. If the merge fails, the message is queued on its own too. The host refuses
+// an update to a row it has claimed or changed since the read (one transaction), so a merge never edits a row
+// already dispatched. shortcut: the list is in creation order while dispatch follows the queue's sort order, so
+// after a user reorders the queue by hand the "last" row may not be the last to run; read sortKey if exposed.
 export async function sendFromThread(
   bb: BbPluginApi,
   args: { threadId: string; senderThreadId?: string; input: SendInput },
@@ -564,10 +569,12 @@ export async function sendFromThread(
     let merge: { rowId: string; content: UpdateInput } | null = null;
     try {
       const tail = (await bb.sdk.threads.queuedMessages.list({ threadId })).at(-1);
-      // Only a plain message the sender queued: never a host notice or a retry row that names the same sender.
+      // A row behind a running turn is waiting on thread-busy on the host (observed live). Never a host notice
+      // or a retry row naming the sender.
       if (
         tail &&
-        tail.state === "queued" &&
+        tail.state === "waiting" &&
+        tail.waitingOn?.kind === "thread-busy" &&
         tail.editable &&
         tail.senderThreadId === senderThreadId &&
         tail.initiator === "agent" &&

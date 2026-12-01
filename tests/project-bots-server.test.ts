@@ -63,7 +63,7 @@ async function setup() {
 
   const threads = new Map<string, ReturnType<typeof makeThreadResponse>>();
   const outlines = new Map<string, { items: Array<{ id: string; role: "user" | "assistant"; preview: string; attachmentSummary: null }>; maxSeq: number }>();
-  const queuedByThread = new Map<string, Array<{ id: string; threadId: string; state: "queued"; initiator: "user" | "agent"; senderThreadId: string | null; sendAt: null; createdAt: number; updatedAt: number; waitingOn: { kind: "thread-busy" } | null; content: Array<{ type: "text"; text: string; mentions: [] }> }>>();
+  const queuedByThread = new Map<string, Array<{ id: string; threadId: string; state: "waiting"; initiator: "user" | "agent"; senderThreadId: string | null; sendAt: null; createdAt: number; updatedAt: number; waitingOn: { kind: "thread-busy" } | null; content: Array<{ type: "text"; text: string; mentions: [] }> }>>();
   let seq = 0;
   const sendMock = vi.fn(async () => ({ ok: true as const, delivery: "sent" as const }));
   const spawnMock = vi.fn(async (args: { projectId: string; visibility?: string }) => {
@@ -845,7 +845,7 @@ describe("bb-project-bots server", () => {
       {
         id: "q_1",
         threadId: "thr_alpha_busy",
-        state: "queued",
+        state: "waiting",
         initiator: "user",
         senderThreadId: null,
         sendAt: null,
@@ -875,7 +875,7 @@ describe("bb-project-bots server", () => {
     };
     expect(inspectRes.totalQueuedFollowUps).toBe(1);
     expect(inspectRes.threads[0]!.queuedFollowUps[0]!.text).toBe("Also add unit tests after feature X");
-    expect(inspectRes.threads[0]!.queuedFollowUps[0]!.state).toBe("queued");
+    expect(inspectRes.threads[0]!.queuedFollowUps[0]!.state).toBe("waiting");
 
     // Each thread's next-turn model as configured now, not as the last turn ran; a failed read says so
     const nextTurnOf = async () =>
@@ -1655,12 +1655,14 @@ describe("bb-project-bots server", () => {
     const { alpha, threads, host, sendMock } = await setup();
     threads.set("thr_busy", makeThreadResponse({ id: "thr_busy", projectId: alpha.id }));
     threads.set("thr_sender", makeThreadResponse({ id: "thr_sender", projectId: alpha.id }));
-    const row = (id: string, senderThreadId: string | null, state = "queued", editable = true) => ({
+    // Shaped like the host's row for a message queued behind a running turn (observed live on 952c2ec)
+    const row = (id: string, senderThreadId: string | null, state = "waiting", editable = true, waitingOn: { kind: string } | null = { kind: "thread-busy" }) => ({
       id,
       threadId: "thr_busy",
       senderThreadId,
       state,
       editable,
+      waitingOn,
       initiator: "agent",
       systemNotice: null as { kind: string } | null,
       payload: { kind: "inline" },
@@ -1685,13 +1687,16 @@ describe("bb-project-bots server", () => {
     expect(texts[0]).toBe("earlier from thr_sender");
     expect(texts.at(-1)).toContain("PR merged, ignore the earlier status.");
 
-    // Never merged past another sender's later row, into a row already being dispatched, or into a scheduled one
-    // nor into a row the host queued under the sender's name (a notice, a retry)
+    // Never merged past another sender's later row, into a row already being dispatched, a scheduled one, or one
+    // whose turn is starting, nor into a row the host queued under the sender's name (a notice, a retry)
     const tails = [
       [row("q_mine", "thr_sender"), row("q_other", "thr_other")],
-      [row("q_mine", "thr_sender", "claimed")],
-      [row("q_mine", "thr_sender", "scheduled")],
-      [row("q_mine", "thr_sender", "queued", false)],
+      [row("q_mine", "thr_sender", "claimed", true, null)],
+      [row("q_mine", "thr_sender", "scheduled", true, { kind: "time" })],
+      [row("q_mine", "thr_sender", "waiting", true, { kind: "time" })],
+      [row("q_mine", "thr_sender", "waiting", true, { kind: "plugin" })],
+      [row("q_mine", "thr_sender", "waiting", false)],
+      [row("q_mine", "thr_sender", "waiting", true, { kind: "turn-starting" })],
       [{ ...row("q_note", "thr_sender"), initiator: "system", systemNotice: { kind: "child-needs-attention" } }],
       [{ ...row("q_retry", "thr_sender"), payload: { kind: "retry" } }],
     ];
@@ -1729,7 +1734,7 @@ describe("bb-project-bots server", () => {
           queuedMessages: {
             // As the host stores it: other key order, a field the plugin did not send
             list: async () => [
-              { id: "q1", state: "queued", editable: true, senderThreadId: "thr_chief", initiator: "agent", systemNotice: null, payload: { kind: "inline" }, updatedAt: 3, content: [{ type: "text", text: "Status A", mentions: [] }, { visibility: "agent-only", mentions: [], text: note.text, type: "text", name: null }] },
+              { id: "q1", state: "waiting", waitingOn: { kind: "thread-busy" }, editable: true, senderThreadId: "thr_chief", initiator: "agent", systemNotice: null, payload: { kind: "inline" }, updatedAt: 3, content: [{ type: "text", text: "Status A", mentions: [] }, { visibility: "agent-only", mentions: [], text: note.text, type: "text", name: null }] },
             ],
             update,
           },
