@@ -2064,6 +2064,38 @@ describe("bb-project-bots server", () => {
     expect(Object.keys(settled)).toEqual(["thr_kept"]);
   });
 
+  it("forgets a bot's routing thread once it is archived, on the event or in reconcile", async () => {
+    const { alpha, beta, threads, host, rootDir } = await setup();
+    const alphaBotId = `projbot_${projectBotHash("/work/alpha")}`;
+    const betaBotId = `projbot_${projectBotHash("/work/beta")}`;
+    threads.set("thr_alpha_old", makeThreadResponse({ id: "thr_alpha_old", projectId: alpha.id }));
+    threads.set("thr_beta_main", makeThreadResponse({ id: "thr_beta_main", projectId: beta.id }));
+    for (const threadId of ["thr_alpha_old", "thr_beta_main"]) await host.harness.behavior.callRpc("conversation_viewed", { threadId });
+    const routing = () => (JSON.parse(readFileSync(join(rootDir, ".state.json"), "utf8")) as { routingThreads: Record<string, string> }).routingThreads;
+    expect(routing()).toEqual({ [alphaBotId]: "thr_alpha_old", [betaBotId]: "thr_beta_main" });
+
+    // Archived while the plugin missed the event: the reconcile pass drops it and keeps the live one
+    threads.set("thr_alpha_old", makeThreadResponse({ id: "thr_alpha_old", projectId: alpha.id, archivedAt: 5 }));
+    await host.harness.runSchedule("lifecycle-sweep");
+    expect(routing()).toEqual({ [betaBotId]: "thr_beta_main" });
+
+    const { errors } = await host.harness.behavior.emitThreadEvent("thread.archived", {
+      thread: makeThreadResponse({ id: "thr_beta_main", projectId: beta.id, archivedAt: 6 }),
+    });
+    expect(errors).toEqual([]);
+    expect(routing()).toEqual({});
+
+    // A Special thread found archived on delivery is demoted without becoming the bot's routing thread
+    threads.set("thr_lander", makeThreadResponse({ id: "thr_lander", projectId: alpha.id }));
+    await host.harness.behavior.callRpc("special_thread_set", { threadId: "thr_lander", botId: alphaBotId, name: "Lander", icon: "merge", instruction: "Land." });
+    await host.harness.behavior.callRpc("conversation_viewed", { threadId: "thr_lander" });
+    threads.set("thr_lander", makeThreadResponse({ id: "thr_lander", projectId: alpha.id, archivedAt: 7 }));
+    threads.set("thr_alpha_worker", makeThreadResponse({ id: "thr_alpha_worker", projectId: alpha.id }));
+    const refused = await host.harness.behavior.callAgentTool("message", { to: "Lander", text: "Merge?" }, { threadId: "thr_alpha_worker", projectId: alpha.id });
+    expect(JSON.stringify(refused)).toContain("has been demoted");
+    expect(routing()).toEqual({});
+  });
+
   it("skips a scheduled lifecycle sweep while the previous one is still running", async () => {
     const rootDir = mkdtempSync(join(tmpdir(), "pb-sweep-guard-"));
     let release!: () => void;

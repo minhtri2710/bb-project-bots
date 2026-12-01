@@ -641,6 +641,7 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       if (store.removeSpecialThread(thread.id)) {
         publish();
       }
+      store.forgetRoutingTo([thread.id]);
       store.endAssignments(thread.id);
     });
 

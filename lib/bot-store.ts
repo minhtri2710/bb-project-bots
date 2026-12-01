@@ -824,6 +824,21 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     return loadState().routingThreads[botId] ?? null;
   }
 
+  function routingThreadIds(): string[] {
+    return [...new Set(Object.values(loadState().routingThreads))];
+  }
+
+  // An archived thread is no longer where messages to its bot go; routing falls back to the bot's newest thread.
+  function forgetRoutingTo(threadIds: readonly string[]): boolean {
+    const gone = new Set(threadIds);
+    const state = loadState();
+    const stale = Object.entries(state.routingThreads).filter(([, threadId]) => gone.has(threadId));
+    if (stale.length === 0) return false;
+    for (const [botId] of stale) delete state.routingThreads[botId];
+    saveState(state);
+    return true;
+  }
+
   function allLastViewed(): Array<{ botId: string; threadId: string }> {
     return Object.entries(loadState().lastViewed).map(([botId, threadId]) => ({ botId, threadId }));
   }
@@ -1002,6 +1017,8 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     allBindings,
     rememberViewed,
     routingThreadId,
+    routingThreadIds,
+    forgetRoutingTo,
     allLastViewed,
     touchUsed,
     allLastUsedAt,

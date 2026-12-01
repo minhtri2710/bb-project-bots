@@ -800,7 +800,10 @@ export function createInboxService(
           if (!targetThread || targetThread.deletedAt != null || targetThread.archivedAt != null) {
             // A deleted thread (e.g. while the plugin was down) leaves more than its Special record behind.
             if (!targetThread || targetThread.deletedAt != null) store.forgetState({ threadIds: [matchingSpecial.threadId] });
-            else store.removeSpecialThread(matchingSpecial.threadId);
+            else {
+              store.removeSpecialThread(matchingSpecial.threadId);
+              store.forgetRoutingTo([matchingSpecial.threadId]);
+            }
             publishSidebar();
             return errorResult(
               `Special thread "${matchingSpecial.name}" (${matchingSpecial.threadId}) is archived or deleted and has been demoted.`,

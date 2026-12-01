@@ -195,6 +195,18 @@ export async function existingThreadIds(bb: BbPluginApi, threadIds: readonly str
   return existing;
 }
 
+// The given threads that are archived (and not deleted). Throws when a read fails.
+export async function archivedThreadIds(bb: BbPluginApi, threadIds: readonly string[]): Promise<Set<string>> {
+  const archived = new Set<string>();
+  for (let i = 0; i < threadIds.length; i += THREAD_IDS_PER_READ) {
+    const chunk = threadIds.slice(i, i + THREAD_IDS_PER_READ);
+    for (const row of await bb.sdk.threads.list({ threadIds: chunk, archived: true, includeHidden: true, limit: chunk.length })) {
+      if (row.deletedAt == null) archived.add(row.id);
+    }
+  }
+  return archived;
+}
+
 // The coordinator owning each listed thread, or null when it belongs to its project's bot, by the same
 // walk as resolveUnaffiliatedOwner; inherited owners are stored as bindings the same way and published,
 // so every reader of bindings (the sidebar, agent configuration) agrees. Ancestors outside the list are
