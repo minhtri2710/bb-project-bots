@@ -1686,6 +1686,9 @@ describe("bb-project-bots server", () => {
     const texts = merged.input.map((block) => block.text);
     expect(texts[0]).toBe("earlier from thr_sender");
     expect(texts.at(-1)).toContain("PR merged, ignore the earlier status.");
+    // The host shows a row's visible blocks back to back: a blank line keeps the two messages apart
+    const shown = merged.input.filter((block) => block.visibility !== "agent-only").map((block) => block.text).join("");
+    expect(shown).toMatch(/^earlier from thr_sender\n\n.*\*\*Bot message/s);
 
     // Never merged past another sender's later row, into a row already being dispatched, a scheduled one, or one
     // whose turn is starting, nor into a row the host queued under the sender's name (a notice, a retry)

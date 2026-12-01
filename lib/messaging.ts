@@ -550,6 +550,8 @@ const MERGED_NOTE = {
   mentions: [],
   visibility: "agent-only" as const,
 };
+// The host shows a row's visible blocks back to back, so without it the newer message's header runs on from the older one.
+const MERGED_SEPARATOR = { type: "text" as const, text: "\n\n---\n\n", mentions: [] };
 
 // One thread's message to another. When the target is busy and the last row in its queue is the sender's own
 // message waiting for the running turn to end, the new input is appended to that row, so the target reads both
@@ -585,7 +587,7 @@ export async function sendFromThread(
         const seen = new Set(earlier.map(blockKey));
         // The report-back note repeats on every message from a coordinator; keep one copy.
         const added = (input as UpdateInput).filter((block) => !(block.type === "text" && block.visibility === "agent-only" && seen.has(blockKey(block))));
-        merge = { rowId: tail.id, content: [...earlier, MERGED_NOTE, ...added] };
+        merge = { rowId: tail.id, content: [...earlier, MERGED_NOTE, MERGED_SEPARATOR, ...added] };
         await bb.sdk.threads.queuedMessages.update({ threadId, queuedMessageId: tail.id, expectedUpdatedAt: tail.updatedAt, input: merge.content });
         return;
       }
