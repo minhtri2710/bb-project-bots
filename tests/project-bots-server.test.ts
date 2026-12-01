@@ -1761,9 +1761,12 @@ describe("bb-project-bots server", () => {
     for (const id of ["thr_failed", "thr_lander"]) threads.set(id, makeThreadResponse({ id, projectId: alpha.id }));
     const setStatus = (status: "error" | "idle" | "active") => threads.set("thr_failed", makeThreadResponse({ id: "thr_failed", projectId: alpha.id, status }));
     setStatus("error");
+    // A provider failure is recorded as provider/error, shaped as observed live on f6fd718
     host.harness.sdk.stub("threads.events.list", (async ({ types }: { types: string[] }) =>
-      types[0] === "system/error"
-        ? [{ type: "system/error", data: { message: "Devin resource_exhausted", code: "resource_exhausted" } }]
+      types[0] !== "client/turn/requested"
+        ? types.includes("provider/error")
+          ? [{ type: "provider/error", data: { message: "Provider error", detail: "Devin resource_exhausted" } }]
+          : []
         : [
             { type: "client/turn/requested", data: { requestId: "req_2", senderThreadId: null, retryOfRequestId: "req_1" } },
             { type: "client/turn/requested", data: { requestId: "req_1", senderThreadId: sender === "chief" ? coordinator.chiefThread.id : sender } },
@@ -1800,7 +1803,7 @@ describe("bb-project-bots server", () => {
     expect(told()).toEqual([chiefThread.id, "thr_lander"].sort());
     const text = (sendMock.mock.calls[0] as unknown as [{ input: Array<{ text: string }> }])[0].input[0]!.text;
     expect(text).toContain("**Reviewer** Special thread (thr_failed)");
-    expect(text).toContain("Devin resource_exhausted (resource_exhausted)");
+    expect(text).toContain("Error: Provider error: Devin resource_exhausted");
     expect(text).toContain("`bb thread retry thr_failed`");
 
     // A retry that fails again is not reported, by the event or by the sweep, even when a sweep ran while it ran
@@ -1826,8 +1829,12 @@ describe("bb-project-bots server", () => {
     expect(byThread.told()).toEqual(["thr_lander"]);
 
     const byUser = await setupFailedTurn(null);
+    // BB's own failure (a turn refused at the door) is recorded as system/error
+    byUser.host.harness.sdk.stub("threads.events.list", (async ({ types }: { types: string[] }) =>
+      types[0] === "client/turn/requested" ? [] : [{ type: "system/error", data: { message: "Turn rejected", code: "rate_limited" } }]) as never);
     await byUser.fail();
     expect(byUser.told()).toEqual([byUser.chiefThread.id]);
+    expect(JSON.stringify(byUser.sendMock.mock.calls)).toContain("Error: Turn rejected (rate_limited)");
 
     // The coordinator that sent it is told once
     const byChief = await setupFailedTurn("chief");

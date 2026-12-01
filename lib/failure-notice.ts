@@ -44,9 +44,11 @@ async function failedTurnSender(bb: BbPluginApi, threadId: string): Promise<stri
 }
 
 async function failureText(bb: BbPluginApi, threadId: string): Promise<string> {
-  const [latest] = await bb.sdk.threads.events.list({ threadId, types: ["system/error"], order: "desc", limit: "1" });
-  const error = latest?.type === "system/error" ? (latest.data as { message: string; code?: string }) : null;
-  return error ? `${error.message}${error.code ? ` (${error.code})` : ""}` : "no error message recorded";
+  // A provider's failure is recorded as provider/error, BB's own as system/error.
+  const [latest] = await bb.sdk.threads.events.list({ threadId, types: ["system/error", "provider/error"], order: "desc", limit: "1" });
+  if (latest?.type === "provider/error") return `${latest.data.message}${latest.data.detail ? `: ${latest.data.detail}` : ""}`;
+  if (latest?.type === "system/error") return `${latest.data.message}${latest.data.code ? ` (${latest.data.code})` : ""}`;
+  return "no error message recorded";
 }
 
 // Reports a bot thread that stopped in error with no retry pending: to the thread that sent the failed turn's
