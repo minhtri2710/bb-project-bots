@@ -138,6 +138,8 @@ const runtimeStateSchema = z.strictObject({
   dreamState: z.record(stateId, botDreamStateSchema).default({}),
   // Per thread: the coordinator thread whose bot message last assigned it work; turns there report back to it.
   assignedBy: z.record(stateId, stateId).default({}),
+  // Per thread in error: when its failure was reported. Cleared once it completes a turn, so a retry that fails again is not reported twice.
+  failureNotices: z.record(stateId, z.number()).default({}),
 });
 type RuntimeState = z.infer<typeof runtimeStateSchema>;
 
@@ -477,6 +479,7 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
       ...Object.entries(state.assignedBy).flat(),
       ...Object.keys(state.specialThreads),
       ...Object.keys(state.settledThreads),
+      ...Object.keys(state.failureNotices),
       ...Object.values(state.lastViewed),
       ...Object.values(state.routingThreads),
       ...Object.values(state.threadOrder).flat(),
@@ -507,7 +510,10 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     for (const [threadId, special] of Object.entries(state.specialThreads)) {
       if (bots.has(special.botId) || threads.has(threadId)) delete state.specialThreads[threadId];
     }
-    for (const threadId of threads) delete state.settledThreads[threadId];
+    for (const threadId of threads) {
+      delete state.settledThreads[threadId];
+      delete state.failureNotices[threadId];
+    }
     for (const map of [state.lastViewed, state.routingThreads]) {
       for (const [botId, threadId] of Object.entries(map)) {
         if (bots.has(botId) || threads.has(threadId)) delete map[botId];
@@ -839,6 +845,29 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     return true;
   }
 
+  function failureNoticed(threadId: string): boolean {
+    return loadState().failureNotices[threadId] !== undefined;
+  }
+
+  function failureNoticeThreadIds(): string[] {
+    return Object.keys(loadState().failureNotices);
+  }
+
+  function noteFailureNotice(threadId: string): void {
+    const state = loadState();
+    state.failureNotices[threadId] = Date.now();
+    saveState(state);
+  }
+
+  function clearFailureNotices(threadIds: readonly string[]): boolean {
+    const state = loadState();
+    const cleared = threadIds.filter((id) => state.failureNotices[id] !== undefined);
+    if (cleared.length === 0) return false;
+    for (const id of cleared) delete state.failureNotices[id];
+    saveState(state);
+    return true;
+  }
+
   function allLastViewed(): Array<{ botId: string; threadId: string }> {
     return Object.entries(loadState().lastViewed).map(([botId, threadId]) => ({ botId, threadId }));
   }
@@ -1029,6 +1058,10 @@ export function createBotStore(rootDir: string = defaultRootDir()) {
     routingThreadId,
     routingThreadIds,
     forgetRoutingTo,
+    failureNoticed,
+    failureNoticeThreadIds,
+    noteFailureNotice,
+    clearFailureNotices,
     allLastViewed,
     touchUsed,
     allLastUsedAt,

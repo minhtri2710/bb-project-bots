@@ -21,6 +21,7 @@ import { COMPACT_TRIGGER_CHARS, DREAM_MARKER, createCompactionRequester, runDrea
 import { MEMORY_MAX_CHARS, MemoryLimitError, applyMemoryOperation } from "./lib/bot-file";
 import { untracedMemoryBlocks } from "./lib/memory-decay";
 import { createInboxService } from "./lib/inbox-server";
+import { noticeFailedThread, noticeFailedThreads } from "./lib/failure-notice";
 import { runLifecycleSweep } from "./lib/lifecycle-sweep";
 import { reconcileState } from "./lib/state-reconcile";
 import {
@@ -657,6 +658,12 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
       store.endAssignments(thread.id);
     });
 
+    bb.events.on("turn.failed", (failure) => noticeFailedThread(bb, store, failure.threadId, publish, failure));
+    // A completed turn ends the failure; the next one is reported again.
+    bb.events.on("thread.idle", ({ thread }) => {
+      store.clearFailureNotices([thread.id]);
+    });
+
     // Automatic Dream Mode background schedule (checks every 15 minutes for bots due to dream)
     bb.background.schedule("dream-sweep", "*/15 * * * *", async () => {
       await runDreamSweep(bb, store, publish);
@@ -684,6 +691,11 @@ export function createProjectBotsServer(options?: { rootDir?: string }) {
             if (await reconcileState(bb, store, inbox)) publish();
           } catch (error) {
             bb.log.warn(`lifecycle-sweep: reconcile failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+          try {
+            await noticeFailedThreads(bb, store, publish);
+          } catch (error) {
+            bb.log.warn(`lifecycle-sweep: failure notices failed: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
       } finally {

@@ -86,10 +86,10 @@ async function setup() {
   const clearContextMock = vi.fn(async () => ({ ok: true as const }));
   const updateThreadMock = vi.fn(async () => ({ ok: true as const }));
 
-  // Like the host: filters by archived/projectId/threadIds, then pages by offset/limit.
-  const listThreads = async (args?: { archived?: boolean; projectId?: string; threadIds?: readonly string[]; offset?: number; limit?: number }) =>
+  // Like the host: filters by archived/projectId/threadIds and leaves hidden threads out unless asked, then pages by offset/limit.
+  const listThreads = async (args?: { archived?: boolean; projectId?: string; threadIds?: readonly string[]; includeHidden?: boolean; offset?: number; limit?: number }) =>
     [...threads.values()]
-      .filter((t) => (args?.archived ? t.archivedAt !== null : t.archivedAt === null) && (!args?.projectId || t.projectId === args.projectId) && (!args?.threadIds || args.threadIds.includes(t.id)))
+      .filter((t) => (args?.archived ? t.archivedAt !== null : t.archivedAt === null) && (!args?.projectId || t.projectId === args.projectId) && (!args?.threadIds || args.threadIds.includes(t.id)) && (args?.includeHidden || t.visibility !== "hidden"))
       .slice(args?.offset ?? 0, (args?.offset ?? 0) + (args?.limit ?? 50));
 
   // Like the host: the listed threads that exist, archived and hidden ones included
@@ -1750,6 +1750,174 @@ describe("bb-project-bots server", () => {
     expect(input.at(-1)!.text).toBe("Status B");
   });
 
+  // A failed turn on thr_failed: the latest turn request is a retry of req_1, sent by `sender`.
+  async function setupFailedTurn(sender: string | null) {
+    const ctx = await setup();
+    const { host, alpha, threads, sendMock } = ctx;
+    const coordinator = await setupCoordinatorThread(ctx);
+    for (const id of ["thr_failed", "thr_lander"]) threads.set(id, makeThreadResponse({ id, projectId: alpha.id }));
+    const setStatus = (status: "error" | "idle" | "active") => threads.set("thr_failed", makeThreadResponse({ id: "thr_failed", projectId: alpha.id, status }));
+    setStatus("error");
+    host.harness.sdk.stub("threads.events.list", (async ({ types }: { types: string[] }) =>
+      types[0] === "system/error"
+        ? [{ type: "system/error", data: { message: "Devin resource_exhausted", code: "resource_exhausted" } }]
+        : [
+            { type: "client/turn/requested", data: { requestId: "req_2", senderThreadId: null, retryOfRequestId: "req_1" } },
+            { type: "client/turn/requested", data: { requestId: "req_1", senderThreadId: sender === "chief" ? coordinator.chiefThread.id : sender } },
+          ]) as never);
+    host.harness.sdk.stub("plugins.callRpc", (async () => ({ requestId: "req_2" })) as never);
+    const fail = () => host.harness.behavior.emitThreadEvent("turn.failed", {
+      threadId: "thr_failed",
+      requestId: "req_2",
+      turnId: null,
+      errorInfo: null,
+      inputAccepted: false,
+      rateLimits: null,
+      attemptNumber: 2,
+      originPluginId: null,
+    });
+    const told = () => (sendMock.mock.calls as unknown as Array<[{ threadId: string; input: Array<{ text: string }> }]>).map(([args]) => args.threadId).sort();
+    sendMock.mockClear();
+    return { ...ctx, ...coordinator, setStatus, fail, told };
+  }
+
+  it("reports a failed Special thread to the thread that sent the failed turn and to the coordinator, once per failure", async () => {
+    const ctx = await setupFailedTurn("thr_lander");
+    const { host, alpha, sendMock, chiefThread, fail, told, setStatus } = ctx;
+    await host.harness.behavior.callRpc("special_thread_set", {
+      threadId: "thr_failed",
+      botId: `projbot_${projectBotHash("/work/alpha")}`,
+      name: "Reviewer",
+      icon: "shield",
+      instruction: "Message Reviewer.",
+    });
+    sendMock.mockClear();
+
+    expect((await fail()).errors).toEqual([]);
+    expect(told()).toEqual([chiefThread.id, "thr_lander"].sort());
+    const text = (sendMock.mock.calls[0] as unknown as [{ input: Array<{ text: string }> }])[0].input[0]!.text;
+    expect(text).toContain("**Reviewer** Special thread (thr_failed)");
+    expect(text).toContain("Devin resource_exhausted (resource_exhausted)");
+    expect(text).toContain("`bb thread retry thr_failed`");
+
+    // A retry that fails again is not reported, by the event or by the sweep, even when a sweep ran while it ran
+    sendMock.mockClear();
+    setStatus("active");
+    await host.harness.behavior.runSchedule("lifecycle-sweep");
+    setStatus("error");
+    await fail();
+    await host.harness.behavior.runSchedule("lifecycle-sweep");
+    expect(sendMock).not.toHaveBeenCalled();
+
+    // A completed turn ends the failure: the next one is reported again
+    setStatus("idle");
+    await host.harness.behavior.emitThreadEvent("thread.idle", { thread: makeThreadResponse({ id: "thr_failed", projectId: alpha.id }), lastAssistantText: null });
+    setStatus("error");
+    await fail();
+    expect(told()).toEqual([chiefThread.id, "thr_lander"].sort());
+  });
+
+  it("reports a failed regular thread to its sender, or to the coordinator when no thread sent the failed turn", async () => {
+    const byThread = await setupFailedTurn("thr_lander");
+    await byThread.fail();
+    expect(byThread.told()).toEqual(["thr_lander"]);
+
+    const byUser = await setupFailedTurn(null);
+    await byUser.fail();
+    expect(byUser.told()).toEqual([byUser.chiefThread.id]);
+
+    // The coordinator that sent it is told once
+    const byChief = await setupFailedTurn("chief");
+    await byChief.fail();
+    expect(byChief.told()).toEqual([byChief.chiefThread.id]);
+
+    // A sender archived since cannot act on it: the coordinator is told instead
+    const archivedSender = await setupFailedTurn("thr_lander");
+    archivedSender.threads.set("thr_lander", { ...archivedSender.threads.get("thr_lander")!, archivedAt: 5 });
+    await archivedSender.fail();
+    expect(archivedSender.told()).toEqual([archivedSender.chiefThread.id]);
+
+    // A hidden thread is reported once too: the sweep sees it and keeps its notice
+    const hidden = await setupFailedTurn("thr_lander");
+    hidden.threads.set("thr_failed", { ...hidden.threads.get("thr_failed")!, visibility: "hidden" });
+    await hidden.fail();
+    await hidden.host.harness.behavior.runSchedule("lifecycle-sweep");
+    await hidden.fail();
+    expect(hidden.told()).toEqual(["thr_lander"]);
+
+    // A failed thread of no bot is looked at once
+    const ownerless = await setupFailedTurn("thr_lander");
+    ownerless.setStatus("idle");
+    ownerless.threads.set("thr_personal", makeThreadResponse({ id: "thr_personal", projectId: ownerless.personal.id, status: "error" }));
+    const queueReads = vi.fn(async () => []);
+    ownerless.host.harness.sdk.stub("threads.queuedMessages.list", queueReads as never);
+    await ownerless.host.harness.behavior.runSchedule("lifecycle-sweep");
+    await ownerless.host.harness.behavior.runSchedule("lifecycle-sweep");
+    expect(queueReads).toHaveBeenCalledTimes(1);
+    expect(ownerless.sendMock).not.toHaveBeenCalled();
+
+    // A thread that left error before the check (a retry already ran) is not reported
+    const recovered = await setupFailedTurn("thr_lander");
+    recovered.setStatus("idle");
+    await recovered.fail();
+    expect(recovered.sendMock).not.toHaveBeenCalled();
+
+    // A failed coordinator thread is not told about itself
+    const chiefFails = await setupFailedTurn(null);
+    chiefFails.threads.set(chiefFails.chiefThread.id, { ...chiefFails.threads.get(chiefFails.chiefThread.id)!, status: "error" });
+    await chiefFails.host.harness.behavior.emitThreadEvent("turn.failed", {
+      threadId: chiefFails.chiefThread.id,
+      requestId: "req_2",
+      turnId: null,
+      errorInfo: null,
+      inputAccepted: false,
+      rateLimits: null,
+      attemptNumber: 1,
+      originPluginId: null,
+    });
+    expect(chiefFails.sendMock).not.toHaveBeenCalled();
+    // ...and with no one to tell, the sweep does not look at it again
+    chiefFails.setStatus("idle");
+    const lookups = vi.fn(async () => []);
+    chiefFails.host.harness.sdk.stub("threads.events.list", lookups as never);
+    await chiefFails.host.harness.behavior.runSchedule("lifecycle-sweep");
+    expect(lookups).not.toHaveBeenCalled();
+  });
+
+  it("waits for provider-retry's decision on the failed turn before looking for a retry", async () => {
+    const { host, queuedByThread, sendMock, fail } = await setupFailedTurn("thr_lander");
+    // provider-retry queues the retry, then records its decision; until then it reports the decision on an older turn
+    let calls = 0;
+    host.harness.sdk.stub("plugins.callRpc", (async () => {
+      if (++calls === 1) throw new Error("provider-retry is not answering yet");
+      queuedByThread.set("thr_failed", [{ id: "qmsg_retry", payload: { kind: "retry" } }] as never);
+      return { requestId: "req_2" };
+    }) as never);
+    await fail();
+    expect(calls).toBe(2);
+    expect(sendMock).not.toHaveBeenCalled();
+  });
+
+  it("leaves a failure with a retry pending to that retry, and the sweep reports what the event could not", async () => {
+    const { host, queuedByThread, sendMock, fail, told } = await setupFailedTurn("thr_lander");
+    queuedByThread.set("thr_failed", [{ id: "qmsg_retry", payload: { kind: "retry" } }] as never);
+    await fail();
+    expect(sendMock).not.toHaveBeenCalled();
+
+    // The retry was cancelled: the sweep reports the thread still in error
+    queuedByThread.delete("thr_failed");
+    sendMock.mockRejectedValueOnce(new Error("thread is archived"));
+    await host.harness.behavior.runSchedule("lifecycle-sweep");
+    expect(told()).toEqual(["thr_lander"]);
+    // That send failed, so the failure is still unreported and the next sweep tries again
+    sendMock.mockClear();
+    await host.harness.behavior.runSchedule("lifecycle-sweep");
+    expect(told()).toEqual(["thr_lander"]);
+    sendMock.mockClear();
+    await host.harness.behavior.runSchedule("lifecycle-sweep");
+    expect(sendMock).not.toHaveBeenCalled();
+  });
+
   async function setupAskedQuestion() {
     const ctx = await setup();
     ctx.threads.set("thr_asker", makeThreadResponse({ id: "thr_asker", projectId: ctx.alpha.id }));
@@ -2264,7 +2432,8 @@ describe("bb-project-bots server", () => {
     expect(list.mock.calls.length).toBe(before + 1);
     release();
     await first;
+    const perSweep = list.mock.calls.length - before;
     await host.harness.runSchedule("lifecycle-sweep");
-    expect(list.mock.calls.length).toBe(before + 2);
+    expect(list.mock.calls.length).toBe(before + 2 * perSweep);
   });
 });
